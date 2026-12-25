@@ -17906,6 +17906,7 @@ async function nbConfigurar({ url, anon, correo, pass, clave }) {
   }
   const despacho = fila ? fila.despacho : info.despacho;
   Object.assign(SY, { modo: 'nube', dir: null, sub: null, key, despacho, dev: 'w' + _hexR(6), cursor: {}, seq: 0, rev: 0, activo: true, err: '' });
+  for (const k of ['syncDir', 'syncCursor', 'syncSeq']) { try { await DB.del('config', k); } catch (e) { /* sin efecto */ } }
   for (const [k, v] of [['syncModo', 'nube'], ['syncNubeUrl', url], ['syncNubeAnon', anon], ['syncKey', key], ['syncDespacho', despacho], ['syncDev', SY.dev], ['syncRev', 0]]) await DB.setCfg(k, v);
   await DB._borrarCrudo('sync_out', await _llaves('sync_out')); await DB._borrarCrudo('sync_meta', await _llaves('sync_meta'));
   if (modo === 'reemplazar') { for (const s of SYNC_ST) { const ks = await _llaves(s); await DB._borrarCrudo(s, s === 'config' ? ks.filter(k => !cfgLocal(k)) : ks); } }
@@ -17951,8 +17952,7 @@ ACT.nbEntrar = async () => {
       <p class="ayuda-campo">Cada cambio se envía al momento y los demás equipos lo reciben en segundos. Los datos viajan y se guardan comprimidos y cifrados con la clave del despacho: Supabase no puede leerlos. Sin Internet trabajas normal y todo se envía al reconectar. Si dos personas modifican el mismo dato, se conserva el cambio más reciente.</p></section>`;
   }
   const base = _ss();
-  if (SY.activo) return base;
-  return `<section class="tarjeta" id="nube"><h2>Sincronización en tiempo real por Internet (laptop y web)</h2>
+  return `<section class="tarjeta" id="nube"><h2>Sincronización en tiempo real por Internet (laptop y web)</h2>${SY.activo ? '<p class="aviso">Esta computadora usa ahora la sincronización por carpeta. Al conectar la nube, se cambia a la sincronización en tiempo real; tus datos se conservan y se suben completos.</p>' : ''}
     <p>Conecta esta computadora y la versión web al mismo despacho en la nube: lo que captures en una se ve en la otra en segundos. Los datos se comprimen y se cifran antes de salir del equipo.</p>
     <ol class="pasos-sync"><li>Crea un proyecto gratuito en supabase.com y ejecuta el script «supabase_EA.Fiscal.sql» en su SQL Editor.</li><li>En Authentication › Users crea el usuario del despacho (correo y contraseña, «Auto Confirm User»).</li><li>Copia la URL del proyecto y la clave pública (Project Settings › API) y conéctate aquí. Usa la misma clave de cifrado en todos los equipos; sin ella nadie puede leer los datos.</li></ol>
     ${esAdmin() ? `<div class="form-grid"><label>URL del proyecto<input id="nbUrl" class="inp" placeholder="https://xxxxxxxx.supabase.co" autocomplete="off"></label><label>Clave pública (anon / publishable)<input id="nbAnon" class="inp" autocomplete="off"></label><label>Correo de la cuenta<input id="nbCorreo" class="inp" type="email" autocomplete="username"></label><label>Contraseña de la cuenta<input id="nbPass" class="inp" type="password" autocomplete="current-password"></label><label>Clave de cifrado del despacho<input id="nbClave" class="inp" type="password" autocomplete="new-password"></label><label>Repite la clave de cifrado<input id="nbClave2" class="inp" type="password" autocomplete="new-password"></label></div><div class="acciones"><button class="btn btn-pri" data-act="nbConectar">Conectar con la nube</button></div>` : '<p class="tenue">Solo el administrador puede conectar la nube.</p>'}</section>` + base;
