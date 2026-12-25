@@ -17958,6 +17958,14 @@ ACT.nbEntrar = async () => {
     ${esAdmin() ? `<div class="form-grid"><label>URL del proyecto<input id="nbUrl" class="inp" placeholder="https://xxxxxxxx.supabase.co" autocomplete="off"></label><label>Clave pública (anon / publishable)<input id="nbAnon" class="inp" autocomplete="off"></label><label>Correo de la cuenta<input id="nbCorreo" class="inp" type="email" autocomplete="username"></label><label>Contraseña de la cuenta<input id="nbPass" class="inp" type="password" autocomplete="current-password"></label><label>Clave de cifrado del despacho<input id="nbClave" class="inp" type="password" autocomplete="new-password"></label><label>Repite la clave de cifrado<input id="nbClave2" class="inp" type="password" autocomplete="new-password"></label></div><div class="acciones"><button class="btn btn-pri" data-act="nbConectar">Conectar con la nube</button></div>` : '<p class="tenue">Solo el administrador puede conectar la nube.</p>'}</section>` + base;
 }; }
 window.addEventListener('online', () => { if (SY.modo === 'nube' && ACC.u) syncAhora(); });
+// La sincronización en la nube aparece al inicio de «Respaldo y ajustes»
+{ const _va = VISTAS.ajustes; VISTAS.ajustes = async function (...a) {
+  let h = await _va.apply(this, a);
+  const m = h.match(/<section class="tarjeta" id="(nube|sincronizacion)">[\s\S]*?<\/section>/); if (!m) return h;
+  let bloque = m[0]; h = h.replace(bloque, '');
+  if (m[1] === 'nube') { const f = h.match(/<section class="tarjeta" id="sincronizacion">[\s\S]*?<\/section>/); if (f) { h = h.replace(f[0], ''); bloque += f[0]; } }
+  const i = h.indexOf('<section'); return i < 0 ? h + bloque : h.slice(0, i) + bloque + h.slice(i);
+}; }
 
 /* --- 99-main.js --- */
 /* ===== Arranque ===== */
