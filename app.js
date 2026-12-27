@@ -1240,8 +1240,10 @@ function lineasAMovs(lineas, ctx = {}, opt = {}) {
     else movs.push({ ...base, monto: r2(mov.monto), dir: mov.dir, cl: mov.cl, saldo: mov.saldo ?? null });
     ult = movs[movs.length - 1]; ult._y = mov._y; ult._x = mov._x; cont = 0;
   };
-  for (const { L } of cands) {
+  for (const { L, bloque: bq } of cands) {
     const toks = L.toks;
+    // movimiento cortado por el cambio de página: fecha y concepto al final de una hoja, importes al inicio de la siguiente
+    const sigPag = o => !!o && L.page === o.page + 1 && !!bq && bq.page === L.page && !movs.some(m => m.page === L.page);
     let f = _fechaInicio(toks, 0, ctx);
     if (!f && anclaDia && /^\d{1,2}$/.test(toks[0] && toks[0].str) && toks[0].x + toks[0].w >= anclaDia.x0 - 2 * hMed && toks[0].x <= anclaDia.x1 + 2 * hMed) {
       const iso = _fechaDia(toks[0].str, ctx); if (iso) f = { fecha: iso, n: 1 };
@@ -1264,7 +1266,7 @@ function lineasAMovs(lineas, ctx = {}, opt = {}) {
       const mov = { page: L.page, _y: L.y, _x: L.words[0].x };
       const usados = aplicar(mov, toks);
       const desc = descDe(toks, 0, usados); const nd = norm(desc);
-      if (pend && pend.page === L.page && mov.monto) { pend.monto = mov.monto; pend.dir = mov.dir; pend.cl = mov.cl; pend.extra = mov.extra; pend.saldo = mov.saldo; if (desc) pend.concepto = (pend.concepto + ' ' + desc).trim(); pend._y = L.y; empujar(pend); pend = null; continue; }
+      if (pend && (pend.page === L.page || sigPag(pend)) && mov.monto) { pend.monto = mov.monto; pend.dir = mov.dir; pend.cl = mov.cl; pend.extra = mov.extra; pend.saldo = mov.saldo; if (desc) pend.concepto = (pend.concepto + ' ' + desc).trim(); pend._y = L.y; empujar(pend); pend = null; continue; }
       if (/^saldo (anterior|inicial)/.test(nd)) { if (!movs.length) meta.saldoInicial = mov.saldo ?? mov.monto; continue; }
       if (RX_RESUMEN.test(nd) || !desc) {
         if (!desc && ult && ult.saldo == null && mov.saldo != null && !mov.monto && ult.page === L.page) ult.saldo = mov.saldo;
@@ -1273,9 +1275,9 @@ function lineasAMovs(lineas, ctx = {}, opt = {}) {
       if (ult && mov.monto) { mov.fecha = ult.fecha; mov.concepto = desc; mov.revisar = false; mov.heredada = true; empujar(mov); }
       continue;
     }
-    const obj = pend || ult;
-    if (obj && L.page === obj.page && L.y - obj._y <= 2.6 * L.h && cont < 4 && !RX_PIE.test(L.n) && !RX_RESUMEN.test(L.n) && L.words[0].x >= obj._x - 1.5 * L.h) {
-      obj.concepto = (obj.concepto + ' ' + L.text).trim(); obj._y = L.y; cont++;
+    const obj = pend || ult, cruza = !!pend && sigPag(pend);
+    if (obj && (cruza || (L.page === obj.page && L.y - obj._y <= 2.6 * L.h)) && cont < 4 && !RX_PIE.test(L.n) && !RX_RESUMEN.test(L.n) && (cruza || L.words[0].x >= obj._x - 1.5 * L.h)) {
+      obj.concepto = (obj.concepto + ' ' + L.text).trim(); obj._y = L.y; if (cruza) obj.page = L.page; cont++;
     }
   }
   // 5) validar la dirección de cada columna con los saldos
