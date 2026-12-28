@@ -977,6 +977,60 @@ function corregirConSaldos(movs, saldoIni) {
   }
   return { malos, corregidos, revisados };
 }
+/** Ubica en qué tramo (entre saldos impresos) está la diferencia y agrega el renglón que no se leyó. Devuelve el diagnóstico. */
+function completarConSaldos(movs, meta) {
+  const diag = [], ins = [];
+  let prev = meta.saldoInicial ?? saldoInicialDerivado(movs), prevF = null, chunk = [];
+  const nuevo = (fecha, dif) => ({ fecha, monto: Math.abs(dif), dir: dif > 0 ? 'abono' : 'cargo', concepto: `Renglón no leído del estado de cuenta (${dif > 0 ? 'depósito' : 'retiro'} calculado con los saldos): escribe el concepto`, referencia: '', saldo: null, faltante: true, revisar: true });
+  const revisar = (arr, dif) => { const c = arr.filter(x => Math.abs(-2 * _sgn(x) - dif) < 0.015); return c.length ? c : null; };
+  for (const m of movs) {
+    chunk.push(m);
+    if (m.saldo == null) continue;
+    if (prev != null) {
+      const suma = r2(sum(chunk, _sgn)), dif = r2(m.saldo - r2(prev + suma));
+      if (Math.abs(dif) > 0.015) {
+        const d = { desde: prevF, hasta: m.fecha, saldoAnt: prev, saldoImp: m.saldo, suma, dif, n: chunk.length };
+        const inv = revisar(chunk, dif);
+        if (inv) d.accion = `Uno de los renglones de ${money(inv[0].monto)} de este tramo está como ${inv[0].dir === 'abono' ? 'depósito' : 'retiro'} y debe ir al revés: usa ⇄ en el que corresponda.`;
+        else { ins.push({ antes: m, mov: nuevo(m.fecha, dif) }); d.accion = `Faltaba un ${dif > 0 ? 'depósito' : 'retiro'} de ${money(Math.abs(dif))}: se agregó como renglón calculado. Si el renglón sí aparece con otro importe, corrige ese importe y quita el agregado.`; d.agregado = true; }
+        diag.push(d);
+      }
+    }
+    prev = m.saldo; prevF = m.fecha; chunk = [];
+  }
+  for (const { antes, mov } of ins) movs.splice(movs.indexOf(antes), 0, mov);
+  if (meta.saldoFinal != null && prev != null && prevF) {
+    const suma = r2(sum(chunk, _sgn)), dif = r2(meta.saldoFinal - r2(prev + suma));
+    if (Math.abs(dif) > 0.015) {
+      const d = { desde: prevF, hasta: null, saldoAnt: prev, saldoImp: meta.saldoFinal, suma, dif, n: chunk.length };
+      const inv = chunk.length ? revisar(chunk, dif) : null;
+      if (!chunk.length) d.accion = `El saldo final leído del documento (${money(meta.saldoFinal)}) no coincide con el saldo del último renglón (${money(prev)}): revisa el saldo final en la parte de arriba.`;
+      else if (inv) d.accion = `Uno de los renglones de ${money(inv[0].monto)} posteriores al último saldo impreso debe ir al revés: usa ⇄.`;
+      else { movs.push(nuevo(chunk[chunk.length - 1].fecha, dif)); d.accion = `Faltaba un ${dif > 0 ? 'depósito' : 'retiro'} de ${money(Math.abs(dif))} después del último saldo impreso: se agregó como renglón calculado.`; d.agregado = true; }
+      diag.push(d);
+    }
+  }
+  return diag;
+}
+/* Operaciones devueltas (rebote): un pago que no procedió y regresa con un depósito por el mismo importe */
+const RX_REBOTE = /\bdev(\.|olucion)? (x |de |por )?(la )?(op|oper|operacion|spei|transf|transferencia|pago|traspaso)\b|abono x dev|operacion (rechazada|devuelta)|\brechaz|reverso de (spei|transf|transferencia|pago)|\bdevuelt[oa]\b|motivo:? ?(excede|cuenta|beneficiario)/;
+function marcarRebotes(movs) {
+  const nums = m => new Set((String(m.concepto || '') + ' ' + (m.referencia || '')).match(/\d{6,}/g) || []);
+  const pares = [];
+  for (const d of movs) {
+    if (d.dir !== 'abono' || d._par || !RX_REBOTE.test(norm(d.concepto))) continue;
+    const nd = nums(d);
+    for (const c of movs) {
+      if (c === d || c._par || c.dir !== 'cargo' || Math.abs(c.monto - d.monto) > 0.009 || c.fecha > d.fecha || Math.abs(daysBetween(c.fecha, d.fecha)) > 15) continue;
+      const comun = [...nums(c)].filter(x => nd.has(x)).length;
+      pares.push({ d, c, s: comun * 100 - Math.abs(daysBetween(c.fecha, d.fecha)) - (movs.indexOf(c) > movs.indexOf(d) ? 30 : 0) });
+    }
+  }
+  pares.sort((a, b) => b.s - a.s);
+  let n = 0;
+  for (const { d, c } of pares) if (!d._par && !c._par) { d._par = c; c._par = d; d.rebote = c.rebote = true; n++; }
+  return n;
+}
 function cuadreEstado(movs, meta = {}) {
   const abonos = sum(movs.filter(m => m.dir === 'abono'), m => m.monto), cargos = sum(movs.filter(m => m.dir === 'cargo'), m => m.monto);
   let ini = meta.saldoInicial, iniCalc = false;
@@ -1276,7 +1330,7 @@ function lineasAMovs(lineas, ctx = {}, opt = {}) {
       continue;
     }
     const obj = pend || ult, cruza = !!pend && sigPag(pend);
-    if (obj && (cruza || (L.page === obj.page && L.y - obj._y <= 2.6 * L.h)) && cont < 4 && !RX_PIE.test(L.n) && !RX_RESUMEN.test(L.n) && (cruza || L.words[0].x >= obj._x - 1.5 * L.h)) {
+    if (obj && (cruza || (L.page === obj.page && L.y - obj._y <= 2.6 * L.h)) && cont < (obj === pend ? 12 : 4) && !RX_PIE.test(L.n) && !RX_RESUMEN.test(L.n) && (cruza || L.words[0].x >= obj._x - 1.5 * L.h)) {
       obj.concepto = (obj.concepto + ' ' + L.text).trim(); obj._y = L.y; if (cruza) obj.page = L.page; cont++;
     }
   }
@@ -1383,6 +1437,7 @@ function metaDeLineas(lineas, ocr = false) {
   m = nt.match(/(?:no\.?|num\.?|numero|n°|#)\s*(?:de\s*)?(?:la\s*)?cuenta\s*:?\s*([\dx*][\dx* -]{4,24}\d)/);
   if (m) meta.cuenta = m[1].replace(/[^\dx*]/g, '');
   meta.banco = detectarBanco(p1.slice(0, 25).map(l => l.text).join(' '), p1.map(l => l.text).join(' '), meta.clabe);
+  meta.tipoCuenta = tipoCuentaDeTexto(n1);
   return meta;
 }
 function metaDeFilas(rows) {
@@ -1561,16 +1616,21 @@ function reprocesarPropuesta(P) {
   P.invertido = ordenarCronologico(movs);
   resolverDirecciones(movs, meta.saldoInicial);
   P.saldos = corregirConSaldos(movs, meta.saldoInicial);
+  P.diag = completarConSaldos(movs, meta);
   movs.forEach((m, i) => {
     m.k = i; m.incluir = true;
     m.concepto = String(m.concepto || '').replace(/\s+/g, ' ').trim().slice(0, 400);
     m.referencia = String(m.referencia || '').slice(0, 80);
     m.efectivo = esEfectivo(m.concepto);
   });
+  P.rebotes = marcarRebotes(movs);
   P.movs = movs; P.metaCalc = meta;
   P.avisos = [...(P.avisosBase || []), ...(r.avisos || [])];
   if (P.saldos.corregidos) P.avisos.push(`Se corrigió la dirección de ${P.saldos.corregidos} movimiento(s) comparando con los saldos impresos.`);
-  if (P.saldos.malos) P.avisos.push(`Hay ${P.saldos.malos} tramo(s) donde el saldo impreso no coincide: revisa los renglones marcados.`);
+  const agreg = P.diag.filter(d => d.agregado).length;
+  if (agreg) P.avisos.push(`Se agregaron ${agreg} renglón(es) que no se habían leído, calculados con los saldos impresos: revisa su concepto (ver «Por qué no cuadraba»).`);
+  else if (P.diag.length) P.avisos.push(`Hay ${P.diag.length} tramo(s) donde el saldo impreso no coincide: ver «Por qué no cuadraba».`);
+  if (P.rebotes) P.avisos.push(`Se identificaron ${P.rebotes} operación(es) devuelta(s): pago y devolución por el mismo importe. Se guardarán como «Operación devuelta» y no cuentan como ingreso ni gasto.`);
   if (P.ctx.supuesto) P.avisos.push('No se encontró el periodo en el documento; revisa el año de las fechas.');
   P.cuadre = cuadreEstado(movs, meta);
   return P;
@@ -1639,6 +1699,7 @@ const CLASES = {
   prestamo: { nombre: 'Préstamo o crédito', grupo: 'noIngreso' },
   aportacion: { nombre: 'Aportación de socios o capital', grupo: 'noIngreso' },
   devolucion: { nombre: 'Devolución o reembolso', grupo: 'noIngreso' },
+  rebote: { nombre: 'Operación devuelta (pago rebotado y su devolución)', grupo: 'noIngreso' },
   ingreso_mes_anterior: { nombre: 'Ingreso de un mes anterior (depositado después)', grupo: 'otroMes' },
   intereses: { nombre: 'Intereses bancarios', grupo: 'justificado' },
   comision: { nombre: 'Comisión bancaria', grupo: 'justificado' },
@@ -1650,8 +1711,8 @@ const CLASES = {
   gasto_sin_cfdi: { nombre: 'Gasto sin factura', grupo: 'riesgo' }
 };
 const CLASES_LADO = {
-  abono: ['traspaso', 'prestamo', 'aportacion', 'devolucion', 'intereses', 'ingreso_mes_anterior', 'otro', 'ingreso_sin_cfdi'],
-  cargo: ['traspaso', 'prestamo', 'comision', 'impuestos', 'nomina', 'efectivo', 'devolucion', 'intereses', 'otro', 'gasto_sin_cfdi']
+  abono: ['traspaso', 'prestamo', 'aportacion', 'devolucion', 'rebote', 'intereses', 'ingreso_mes_anterior', 'otro', 'ingreso_sin_cfdi'],
+  cargo: ['traspaso', 'prestamo', 'comision', 'impuestos', 'nomina', 'efectivo', 'devolucion', 'rebote', 'intereses', 'otro', 'gasto_sin_cfdi']
 };
 const JUST_CFDI = {
   por_cobrar: 'Pendiente de cobro o pago',
@@ -1667,7 +1728,7 @@ const REGLAS_CLASE = [
   ['efectivo', /retiro (de |en )?(efectivo|cajero)|disposicion (de )?efectivo|\batm\b|cajero automatico/, 'cargo'],
   ['traspaso', /traspaso (entre|a|de) (mis )?cuentas|cuentas? propias?|mismo titular|traspaso propio|entre cuentas/, null],
   ['intereses', /\bintereses?\b|rendimientos?/, null],
-  ['devolucion', /devolucion|reembolso|reverso|contracargo|cancelacion de cargo/, 'abono'],
+  ['devolucion', /devolucion|reembolso|reverso|contracargo|cancelacion de cargo|abono x dev|\bdev(\.|olucion)? (x |de |por )?(op|operacion|spei|transferencia)\b|operacion (rechazada|devuelta)/, 'abono'],
   ['prestamo', /prestamo|credito simple|disposicion de credito|financiamiento/, null],
   ['nomina', /nomina|dispersion|sueldos|salarios/, 'cargo']
 ];
@@ -1820,6 +1881,10 @@ async function conciliarAuto(rfc, periodo, cfg) {
   const pkG = mapaPartidas(grupos);
   const ini = periodo + '-01', fin = finMes(periodo);
   const desde = addDays(ini, -((+cfg.diasDespues || 45) + 5)), hasta = addDays(fin, (+cfg.diasAntes || 5) + 5);
+  const rebR = movsPer.filter(m => !m.gid && !m.clase).sort((a, b) => a.fecha.localeCompare(b.fecha) || (a.orden ?? 0) - (b.orden ?? 0));
+  marcarRebotes(rebR);
+  for (const m of rebR) { if (m._par) { m.clase = 'rebote'; m.claseAuto = true; m.parRebote = m._par.id; } }
+  for (const m of rebR) { delete m._par; delete m.rebote; }
   const libres = movsPer.filter(m => !m.gid && !m.clase);
   libres.forEach(m => { m._n = _alnum((m.concepto || '') + ' ' + (m.referencia || '')); });
   const parts = partidasDe(cfdis).filter(p => !pkG.has(p.pk) && !p.cancelado && !p.just && !(p.ppd && p.conComplemento) && p.fecha >= desde && p.fecha <= hasta);
@@ -1890,6 +1955,7 @@ async function conciliarAuto(rfc, periodo, cfg) {
   let clasificados = 0;
   const cambios = new Map();
   for (const m of libres) if (m.gid) cambios.set(m.id, m);
+  for (const m of rebR) if (m.clase === 'rebote' && m.claseAuto) { cambios.set(m.id, m); clasificados++; }
   if (cfg.autoClasificar) {
     for (const m of libres) {
       if (m.gid) continue;
@@ -1911,7 +1977,7 @@ async function deshacerAuto(rfc, periodo) {
   for (const m of movs) {
     let c = false;
     if (m.gid && ids.has(m.gid)) { delete m.gid; c = true; }
-    if (m.claseAuto) { delete m.clase; delete m.claseAuto; c = true; }
+    if (m.claseAuto) { delete m.clase; delete m.claseAuto; delete m.parRebote; c = true; }
     if (c) cambios.push(m);
   }
   await DB.delMany('grupos', [...ids]);
@@ -2385,6 +2451,17 @@ function alertasPeriodo(D, periodo, R, cfg, opt = {}) {
   const orden = { alta: 0, media: 1, info: 2 };
   return A.sort((a, b) => orden[a.sev] - orden[b.sev]);
 }
+// Tipo de cuenta: tarjeta de débito, tarjeta de crédito o cuenta de cheques
+const TIPOS_CTA = { debito: 'Débito', credito: 'Crédito', cheques: 'Cheques' };
+function tipoCuentaDeTexto(t) {
+  const n = norm(t);
+  if (/tarjeta de credito|limite de credito|pago minimo|pago para no generar intereses|fecha limite de pago|credito disponible/.test(n)) return 'credito';
+  if (/tarjeta de debito|cuenta de ahorro|cuenta de nomina|\bdebito\b/.test(n)) return 'debito';
+  if (/cuenta de cheques|cuenta cheques|chequera|cheques (con|sin) /.test(n)) return 'cheques';
+  return '';
+}
+const chipTipoCta = cu => cu && TIPOS_CTA[cu.tipo] ? `<span class="chip chip-cta-${cu.tipo}">${TIPOS_CTA[cu.tipo]}</span>` : '';
+const opcionesTipoCta = v => `<option value="">Sin definir</option>${Object.entries(TIPOS_CTA).map(([k, t]) => `<option value="${k}"${v === k ? ' selected' : ''}>${t}</option>`).join('')}`;
 function etiquetaCuenta(cu) {
   if (!cu) return 'Sin cuenta';
   const num = cu.numero ? ' ····' + String(cu.numero).slice(-4) : (cu.clabe ? ' ····' + String(cu.clabe).slice(-4) : '');
@@ -2658,12 +2735,47 @@ const NAV = [['mando', 'Centro de mando'], ['panel', 'Panel del despacho'], ['co
 function pintarNav() {
   $('#nav').innerHTML = NAV.map(([v, t]) => `<button class="nav-i${S.vista === v ? ' activo' : ''}" data-act="nav" data-v="${v}"${S.vista === v ? ' aria-current="page"' : ''}>${icono(v)}<span>${t}</span></button>`).join('');
 }
+/* Filtro de contribuyentes por régimen: «Según la sección» muestra solo los que corresponden al tema que se trabaja */
+const REG_SECCION = { agapes: ['622'], plataformas: ['625'], anualSS: ['605'], anualPM: ['PM'], nominaPF: ['PF'] };
+const regsContrib = c => [c.regimen, ...(c.regimenes || [])].filter((r, i, a) => r && a.indexOf(r) === i);
+const etqReg = k => k === 'PF' ? 'Personas físicas' : k === 'PM' ? 'Personas morales' : k === 'SR' ? 'Sin régimen registrado' : `${k} ${REGIMENES[k] || ''}`.trim();
+function cumpleReg(c, fs) {
+  if (!fs) return true;
+  const rs = regsContrib(c);
+  return fs.some(f => f === 'PF' ? tipoPersona(c.rfc) === 'Física' : f === 'PM' ? tipoPersona(c.rfc) === 'Moral' : f === 'SR' ? !rs.length : rs.includes(f));
+}
+function filtroRegActivo() { const f = S.filtroReg ?? 'auto'; return f === 'auto' ? (REG_SECCION[S.vista] || null) : f ? [f] : null; }
+function opcionesReg(f, conAuto) {
+  const cnt = k => S.contribs.filter(c => cumpleReg(c, [k])).length, auto = REG_SECCION[S.vista];
+  const op = (v, t) => `<option value="${v}"${f === v ? ' selected' : ''}>${esc(t)}</option>`;
+  const usados = Object.keys(REGIMENES).filter(k => cnt(k)), sr = cnt('SR');
+  return (conAuto ? op('auto', auto ? `Según la sección: ${auto.map(etqReg).join(', ')}` : 'Según la sección (todos)') : '') + op('', `Todos los regímenes (${S.contribs.length})`)
+    + `<optgroup label="Tipo de persona">${op('PF', `Personas físicas (${cnt('PF')})`)}${op('PM', `Personas morales (${cnt('PM')})`)}</optgroup>`
+    + `<optgroup label="Régimen fiscal">${usados.map(k => op(k, `${etqReg(k)} (${cnt(k)})`)).join('')}${sr ? op('SR', `Sin régimen registrado (${sr})`) : ''}</optgroup>`;
+}
+let _topVista = null;
+(() => { try { const st = document.createElement('style'); st.textContent = '.top .t-reg select{min-width:150px;max-width:250px}.chip-cta-debito{background:#E7F4EC;color:#1F6B3A;border-color:#B7DCC4}.chip-cta-credito{background:#FCEBEA;color:#9B2C22;border-color:#F0C2BD}.chip-cta-cheques{background:#E8F0FB;color:#1E4E8C;border-color:#BFD3F0}.inp.inp-mini{padding:2px 6px;font-size:12px;min-width:0;height:auto}'; document.head.appendChild(st); } catch (e) { /* estilos opcionales */ } })();
+CHG.filtroReg = el => { S.filtroReg = el.value; DB.setCfg('filtroReg', el.value); pintarTop(); };
 function pintarTop() {
+  _topVista = S.vista;
   const sel = $('#selRfc');
-  sel.innerHTML = S.contribs.length
-    ? S.contribs.map(c => `<option value="${esc(c.rfc)}"${c.rfc === S.rfc ? ' selected' : ''}>${esc(c.nombre)} (${esc(c.rfc)})</option>`).join('')
-    : '<option value="">Sin contribuyentes registrados</option>';
+  let fr = $('#selReg');
+  if (!fr && sel) { const lab = document.createElement('label'); lab.className = 't-reg'; lab.innerHTML = 'Régimen<select id="selReg" class="inp" data-chg="filtroReg" aria-label="Filtrar contribuyentes por régimen"></select>'; sel.closest('label').before(lab); fr = $('#selReg'); }
+  if (fr) { fr.innerHTML = opcionesReg(S.filtroReg ?? 'auto', true); fr.disabled = !S.contribs.length; }
+  const fs = filtroRegActivo(), lista = S.contribs.filter(c => cumpleReg(c, fs)), actual = S.contribs.find(c => c.rfc === S.rfc);
+  const opt = c => `<option value="${esc(c.rfc)}"${c.rfc === S.rfc ? ' selected' : ''}>${esc(c.nombre)} (${esc(c.rfc)})</option>`;
+  let html = '';
+  if (!S.contribs.length) html = '<option value="">Sin contribuyentes registrados</option>';
+  else {
+    if (actual && !lista.includes(actual)) html += `<optgroup label="Seleccionado (fuera del filtro)">${opt(actual)}</optgroup>`;
+    if (!lista.length) html += '<option value="" disabled>Ningún contribuyente con este filtro</option>';
+    const g = new Map(); for (const c of lista) { const k = c.regimen || ''; if (!g.has(k)) g.set(k, []); g.get(k).push(c); }
+    const claves = [...g.keys()].sort((a, b) => (a === '') - (b === '') || a.localeCompare(b));
+    html += claves.length > 1 ? claves.map(k => `<optgroup label="${esc(k ? etqReg(k) : 'Sin régimen registrado')} (${g.get(k).length})">${g.get(k).map(opt).join('')}</optgroup>`).join('') : lista.map(opt).join('');
+  }
+  sel.innerHTML = html;
   sel.disabled = !S.contribs.length;
+  const lb = sel.closest('label'); if (lb && lb.firstChild && lb.firstChild.nodeType === 3) lb.firstChild.nodeValue = fs && S.contribs.length ? `Contribuyente (${lista.length} de ${S.contribs.length})` : 'Contribuyente';
   const [y, m] = S.periodo.split('-').map(Number);
   $('#selMes').innerHTML = MESES.map((n, i) => `<option value="${i + 1}"${i + 1 === m ? ' selected' : ''}>${n.charAt(0).toUpperCase() + n.slice(1)}</option>`).join('');
   const hoy = new Date().getFullYear(); const anios = []; for (let a = hoy + 1; a >= 2014; a--) anios.push(a);
@@ -2685,6 +2797,7 @@ let _renderN = 0;
 async function render() {
   const n = ++_renderN; _editT = 0;
   pintarNav();
+  if (_topVista !== S.vista) try { pintarTop(); } catch (e) { console.error(e); }
   const main = $('#main');
   try {
     const html = await VISTAS[S.vista]();
@@ -2811,19 +2924,26 @@ VISTAS.contribuyentes = async () => {
   if (!S.contribs.length) return cabecera('Contribuyentes', `0 de ${MAX_RFC} registrados`, acc) + sinContrib('la aplicación');
   return cabecera('Contribuyentes', `${S.contribs.length} de ${MAX_RFC} registrados`, acc) + `
   <div class="barra-filtros"><label class="buscar">${icono('buscar')}<input type="search" placeholder="Buscar por RFC o nombre" data-inp="buscarContrib" aria-label="Buscar"></label>
+  <select class="inp" data-chg="filtroRegLista" aria-label="Filtrar por régimen">${opcionesReg(S.filtroRegLista || '', false)}</select>
   <div class="cupo" title="Capacidad de la licencia"><div class="avance"><i style="width:${Math.round(100 * S.contribs.length / MAX_RFC)}%"></i></div><small>${MAX_RFC - S.contribs.length} lugares disponibles</small></div></div>
   <div class="tabla-caja"><table class="tabla libro" id="tContrib"><thead><tr><th>RFC</th><th>Nombre o razón social</th><th>Tipo</th><th>Régimen</th><th>Cuentas bancarias</th><th class="c-acc">Acciones</th></tr></thead><tbody>
-  ${S.contribs.map(c => { const cs = nCu.get(c.rfc) || []; return `<tr data-q="${esc(norm(c.rfc + ' ' + c.nombre))}">
+  ${S.contribs.map(c => { const cs = nCu.get(c.rfc) || [], rs = regsContrib(c); return `<tr data-q="${esc(norm(c.rfc + ' ' + c.nombre))}" data-reg="${esc([...rs, tipoPersona(c.rfc) === 'Física' ? 'PF' : 'PM', rs.length ? '' : 'SR'].join(' ').trim())}"${S.filtroRegLista && !cumpleReg(c, [S.filtroRegLista]) ? ' hidden' : ''}>
     <td class="rfc">${esc(c.rfc)}</td><td>${esc(c.nombre)}${c.demo ? ' <span class="chip">ejemplo</span>' : ''}</td><td>${tipoPersona(c.rfc)}</td>
     <td>${c.regimen ? `<span title="${esc(REGIMENES[c.regimen] || '')}">${esc(c.regimen)} ${esc((REGIMENES[c.regimen] || '').slice(0, 34))}</span>` : '<span class="tenue">—</span>'}</td>
-    <td>${cs.length ? cs.map(cu => `<span class="chip">${esc(etiquetaCuenta(cu))}</span>`).join(' ') : '<span class="txt-pend">Sin cuentas</span>'}</td>
+    <td>${cs.length ? cs.map(cu => `<span class="chip">${esc(etiquetaCuenta(cu))}${TIPOS_CTA[cu.tipo] ? ' · ' + TIPOS_CTA[cu.tipo] : ''}</span>`).join(' ') : '<span class="txt-pend">Sin cuentas</span>'}</td>
     <td class="c-acc"><button class="btn-ic" data-act="editarContrib" data-rfc="${esc(c.rfc)}" title="Editar datos y cuentas" aria-label="Editar">${icono('editar')}</button><button class="btn-ic" data-act="abrirRFC" data-rfc="${esc(c.rfc)}" title="Abrir conciliación" aria-label="Abrir conciliación">${icono('conciliacion')}</button><button class="btn-ic peligro" data-act="borrarContrib" data-rfc="${esc(c.rfc)}" title="Eliminar" aria-label="Eliminar">${icono('basura')}</button></td></tr>`; }).join('')}
   </tbody></table></div>`;
 };
-INP.buscarContrib = el => { const q = norm(el.value); $$('#tContrib tbody tr').forEach(tr => { tr.hidden = q && !tr.dataset.q.includes(q); }); };
+function _filtrarTablaContrib() {
+  const b = $('[data-inp="buscarContrib"]'), q = norm(b ? b.value : ''), r = S.filtroRegLista || '';
+  $$('#tContrib tbody tr').forEach(tr => { tr.hidden = !!((q && !tr.dataset.q.includes(q)) || (r && !(tr.dataset.reg || '').split(' ').includes(r))); });
+}
+INP.buscarContrib = () => _filtrarTablaContrib();
+CHG.filtroRegLista = el => { S.filtroRegLista = el.value; _filtrarTablaContrib(); };
 function _filaCuenta(cu, i) {
   return `<tr data-i="${i}">
     <td><select class="inp" data-f="banco" aria-label="Banco">${BANCOS.map(b => `<option value="${b.id}"${b.id === cu.banco ? ' selected' : ''}>${esc(b.nombre)}</option>`).join('')}</select></td>
+    <td><select class="inp" data-f="tipo" aria-label="Tipo de cuenta">${opcionesTipoCta(cu.tipo || '')}</select></td>
     <td><input class="inp" data-f="numero" value="${esc(cu.numero || '')}" placeholder="Número o últimos 4" aria-label="Número de cuenta"></td>
     <td><input class="inp" data-f="clabe" value="${esc(cu.clabe || '')}" maxlength="22" placeholder="18 dígitos" aria-label="CLABE" data-inp="clabeInp"></td>
     <td><input class="inp" data-f="alias" value="${esc(cu.alias || '')}" placeholder="Ej. Cheques" aria-label="Alias"></td>
@@ -2848,7 +2968,7 @@ async function formContrib(c) {
   </div>
   <h3 class="sub-h">Cuentas bancarias</h3>
   <p class="ayuda-campo">Registra cada cuenta cuyos estados de cuenta vas a cargar. La CLABE ayuda a reconocer la cuenta automáticamente.</p>
-  <div class="tabla-caja"><table class="tabla compacta" id="tCuentasForm"><thead><tr><th>Banco</th><th>Número</th><th>CLABE</th><th>Alias</th><th>Moneda</th><th></th></tr></thead><tbody>${S.formCuentas.map(_filaCuenta).join('')}</tbody></table></div>
+  <div class="tabla-caja"><table class="tabla compacta" id="tCuentasForm"><thead><tr><th>Banco</th><th>Tipo</th><th>Número</th><th>CLABE</th><th>Alias</th><th>Moneda</th><th></th></tr></thead><tbody>${S.formCuentas.map(_filaCuenta).join('')}</tbody></table></div>
   <button class="btn btn-sec" data-act="agregarCuentaForm">${icono('mas')}Agregar cuenta</button>
   <h3 class="sub-h">Categorías de ingreso</h3>
   <p class="ayuda-campo">Para saber cuánto se vende de cada tipo (por ejemplo venta de bicicletas, venta de refacciones y mantenimiento). Las facturas se clasifican solas con las palabras clave de sus conceptos: gana la palabra que aparece primero en la descripción. También puedes escribir claves de producto del SAT.</p>
@@ -2880,7 +3000,7 @@ function _leerCuentasForm() {
   return $$('#tCuentasForm tbody tr').map(tr => {
     const i = +tr.dataset.i, base = S.formCuentas[i] || {};
     const v = f => $(`[data-f="${f}"]`, tr).value.trim();
-    return { ...base, banco: v('banco'), numero: v('numero').replace(/\s/g, ''), clabe: v('clabe').replace(/\D/g, ''), alias: v('alias'), moneda: v('moneda') };
+    return { ...base, banco: v('banco'), tipo: v('tipo'), numero: v('numero').replace(/\s/g, ''), clabe: v('clabe').replace(/\D/g, ''), alias: v('alias'), moneda: v('moneda') };
   });
 }
 ACT.nuevoContrib = async () => { if (S.contribs.length >= MAX_RFC) { await avisar('Límite alcanzado', `Ya tienes ${MAX_RFC} contribuyentes registrados, que es el máximo de esta versión. Elimina alguno para registrar otro.`); return; } await formContrib(null); };
@@ -3653,14 +3773,29 @@ function htmlCuadrePv() {
     <span><small>Saldo esperado</small><b class="num">${c.esperado != null ? money(c.esperado) : '—'}</b></span>
     <span><small>Saldo final ${c.finCalc ? '(último renglón)' : 'del documento'}</small><b class="num">${c.fin != null ? money(c.fin) : '—'}</b></span>
     <span class="pv-res">${c.cuadra == null ? 'Sin saldos para validar: revisa contra el documento' : c.cuadra ? 'Cuadra' : 'No cuadra por ' + moneyS(c.dif)}</span></div>
-    <p class="pv-cuenta">${incl.length} de ${P.movs.length} renglones se guardarán${P.movs.some(m => m.dup) ? ` <span class="sep">|</span> ${P.movs.filter(m => m.dup).length} ya estaban cargados y se desmarcaron` : ''}${P.movs.some(m => m.revisar) ? ` <span class="sep">|</span> <span class="txt-pend">${P.movs.filter(m => m.revisar).length} por revisar</span>` : ''}</p>`;
+    <p class="pv-cuenta">${incl.length} de ${P.movs.length} renglones se guardarán${P.movs.some(m => m.dup) ? ` <span class="sep">|</span> ${P.movs.filter(m => m.dup).length} ya estaban cargados y se desmarcaron` : ''}${P.movs.some(m => m.revisar) ? ` <span class="sep">|</span> <span class="txt-pend">${P.movs.filter(m => m.revisar).length} por revisar</span>` : ''}${P.movs.some(m => m._par) ? ` <span class="sep">|</span> ${P.movs.filter(m => m._par).length / 2 | 0} operación(es) devuelta(s)` : ''}</p>${htmlDiagPv(c)}`;
+}
+/** Explica por qué no cuadra: tramo entre saldos impresos donde está la diferencia y qué se hizo */
+function htmlDiagPv(c) {
+  const P = S.pv.P, dg = P.diag || [];
+  let pistas = '';
+  if (c.cuadra === false && !dg.length) {
+    const a = Math.abs(c.dif), igual = P.movs.filter(m => Math.abs(m.monto - a) < 0.015), mitad = P.movs.filter(m => Math.abs(2 * m.monto - a) < 0.015);
+    pistas = `<li>El documento no trae saldo por renglón, así que no se puede ubicar el tramo exacto. Falta ${c.dif > 0 ? 'sumar un depósito' : 'sumar un retiro'} de ${money(a)} (o sobra lo contrario).</li>`
+      + (mitad.length ? `<li>Hay ${mitad.length} renglón(es) de ${money(a / 2)}: si alguno está como ${c.dif > 0 ? 'retiro y es depósito' : 'depósito y es retiro'}, inviértelo con ⇄.</li>` : '')
+      + (igual.length ? `<li>Hay ${igual.length} renglón(es) de ${money(a)}: revisa que no esté duplicado, desmarcado o en la columna equivocada.</li>` : '')
+      + '<li>Revisa también que el saldo inicial y el saldo final leídos sean los del documento.</li>';
+  }
+  if (!dg.length && !pistas) return '';
+  return `<details class="pv-diag"${c.cuadra === false || dg.some(d => d.agregado) ? ' open' : ''}><summary><b>Por qué no cuadraba</b> <span class="tenue">(${dg.length || 1})</span></summary>
+    ${dg.length ? `<div class="tabla-caja"><table class="tabla compacta"><thead><tr><th>Tramo</th><th class="num">Saldo anterior</th><th class="num">Movimientos (neto)</th><th class="num">Saldo impreso</th><th class="num">Diferencia</th><th>Qué pasó</th></tr></thead><tbody>${dg.map(d => `<tr><td>${d.desde ? fmtFecha(d.desde) : 'Saldo inicial'} → ${d.hasta ? fmtFecha(d.hasta) : 'Saldo final'}<br><small class="tenue">${d.n} renglón(es)</small></td><td class="num">${money(d.saldoAnt)}</td><td class="num">${money(d.suma)}</td><td class="num">${money(d.saldoImp)}</td><td class="num txt-riesgo">${money(d.dif)}</td><td>${esc(d.accion || '')}</td></tr>`).join('')}</tbody></table></div>` : `<ul class="lista-err">${pistas}</ul>`}</details>`;
 }
 function filaPv(m) {
   const v = d => m.dir === d && m.monto ? m.monto.toFixed(2) : '';
   return `<tr data-k="${m.k}" class="${m.incluir ? '' : 'excluido'}${m.revisar ? ' revisar' : ''}">
     <td class="c-chk"><input type="checkbox" data-chg="pvIncluir" data-k="${m.k}"${m.incluir ? ' checked' : ''} aria-label="Incluir"></td>
     <td><input type="date" class="inp" data-chg="pvCampo" data-f="fecha" data-k="${m.k}" value="${m.fecha}" aria-label="Fecha"></td>
-    <td class="c-conc"><div class="pv-conc"><input class="inp" data-chg="pvCampo" data-f="concepto" data-k="${m.k}" value="${esc(m.concepto)}" aria-label="Concepto">${m.dup ? '<span class="chip">ya cargado</span>' : ''}${m.corregido ? '<span class="chip">corregido con saldo</span>' : ''}${m.efectivo ? '<span class="chip chip-ef">efectivo</span>' : ''}</div></td>
+    <td class="c-conc"><div class="pv-conc"><input class="inp" data-chg="pvCampo" data-f="concepto" data-k="${m.k}" value="${esc(m.concepto)}" aria-label="Concepto">${m.dup ? '<span class="chip">ya cargado</span>' : ''}${m.corregido ? '<span class="chip">corregido con saldo</span>' : ''}${m.faltante ? '<span class="chip chip-cta-credito">calculado con saldos</span>' : ''}${m._par ? `<span class="chip chip-cta-cheques" title="Pago que no procedió y su devolución por el mismo importe">${m.dir === 'cargo' ? 'pago devuelto' : 'devolución del pago'}</span>` : ''}${m.efectivo ? '<span class="chip chip-ef">efectivo</span>' : ''}</div></td>
     <td><input class="inp num" inputmode="decimal" data-chg="pvCampo" data-f="cargo" data-k="${m.k}" value="${v('cargo')}" aria-label="Retiro"></td>
     <td><input class="inp num" inputmode="decimal" data-chg="pvCampo" data-f="abono" data-k="${m.k}" value="${v('abono')}" aria-label="Depósito"></td>
     <td class="num">${m.saldo != null ? money(m.saldo) : ''}</td>
@@ -3754,8 +3889,11 @@ ACT.pvGuardar = async () => {
   let cuentaId = S.pv.cuentaId;
   if (!cuentaId || cuentaId === '__nueva') {
     const num = String(P.meta.cuenta || '').replace(/\D/g, '');
-    const cu = { id: uid('cu'), rfc: D.rfc, banco: P.meta.banco || 'otro', numero: num ? num.slice(-10) : '', clabe: P.meta.clabe || '', alias: '', moneda: 'MXN', creado: Date.now() };
+    const cu = { id: uid('cu'), rfc: D.rfc, banco: P.meta.banco || 'otro', tipo: P.meta.tipoCuenta || '', numero: num ? num.slice(-10) : '', clabe: P.meta.clabe || '', alias: '', moneda: 'MXN', creado: Date.now() };
     await DB.put('cuentas', cu); cuentaId = cu.id;
+  } else if (P.meta.tipoCuenta) {
+    const cu0 = D.cuentas.find(c => c.id === cuentaId);
+    if (cu0 && !cu0.tipo) await DB.put('cuentas', { ...cu0, tipo: P.meta.tipoCuenta });
   }
   if (S.pv.reemplazar && S.pv.rango) {
     const viejos = D.movs.filter(m => m.cuentaId === cuentaId && m.fecha >= S.pv.rango[0] && m.fecha <= S.pv.rango[1]);
@@ -3768,6 +3906,7 @@ ACT.pvGuardar = async () => {
     await DB.put('archivos', a); lote.archivoId = a.id;
   }
   const regs = movs.map((m, i) => ({ id: uid('m'), rfc: D.rfc, cuentaId, lote: lote.id, fecha: m.fecha, periodo: m.fecha.slice(0, 7), concepto: m.concepto || '(sin concepto)', referencia: m.referencia || '', monto: r2(m.monto), dir: m.dir, saldo: m.saldo ?? null, efectivo: !!m.efectivo && m.dir === 'abono', revisar: !!m.revisar, orden: i }));
+  movs.forEach((m, i) => { const j = m._par ? movs.indexOf(m._par) : -1; if (j >= 0) Object.assign(regs[i], { clase: 'rebote', claseAuto: true, parRebote: regs[j].id }); });
   await DB.put('lotes', lote);
   await DB.putMany('movs', regs);
   const pers = [...new Set(regs.map(r => r.periodo))].sort();
@@ -5327,27 +5466,36 @@ VISTAS.movimientos = async () => {
   let h = cabecera('Estados de cuenta', `${esc(D.contrib.nombre)} <span class="rfc">${esc(D.rfc)}</span> <span class="sep">|</span> ${nombreMesCap(per)}`, D.cuentas.length ? `<button class="btn btn-pri" data-act="nuevoMov">${icono('mas')}Agregar movimiento</button>` : '');
   if (!D.cuentas.length) return h + `<div class="aviso">${marca('pendiente')}<div>Este contribuyente no tiene cuentas bancarias. Regístralas en su ficha o carga un estado de cuenta.</div><button class="btn btn-sec" data-act="editarContrib" data-rfc="${esc(D.rfc)}">Agregar cuenta</button></div>`;
   const cua = cuadrePorCuenta(D, per).filter(x => x.n || D.cuentas.length === 1);
-  h += `<div class="tabla-caja"><table class="tabla libro compacta"><thead><tr><th class="c-mk"></th><th>Cuenta</th><th class="num">Movimientos</th><th class="num">Saldo inicial</th><th class="num">Depósitos</th><th class="num">Retiros</th><th class="num">Saldo final calculado</th><th class="num">Saldo final del estado</th><th class="num">Diferencia</th></tr></thead><tbody>${cua.map(x => {
+  h += `<div class="tabla-caja"><table class="tabla libro compacta"><thead><tr><th class="c-mk"></th><th>Cuenta</th><th>Tipo de cuenta</th><th class="num">Movimientos</th><th class="num">Saldo inicial</th><th class="num">Depósitos</th><th class="num">Retiros</th><th class="num">Saldo final calculado</th><th class="num">Saldo final del estado</th><th class="num">Diferencia</th></tr></thead><tbody>${cua.map(x => {
     const lote = D.lotes.find(l => l.tipo === 'banco' && l.cuentaId === x.cuenta.id && (l.ini || '').slice(0, 7) === per && (l.fin || '').slice(0, 7) === per && l.saldoInicial != null);
     const ini = lote ? lote.saldoInicial : x.ini, fin = lote && lote.saldoFinal != null ? lote.saldoFinal : x.fin;
     const calc = ini != null ? r2(ini + (x.dep || 0) - (x.ret || 0)) : null, dif = calc != null && fin != null ? r2(fin - calc) : null;
-    return `<tr><td class="c-mk">${marca(dif == null ? 'justificado' : Math.abs(dif) < 0.01 ? 'conciliado' : 'riesgo')}</td><td>${esc(etiquetaCuenta(x.cuenta))}</td><td class="num">${x.n || 0}</td><td class="num">${ini != null ? money(ini) : '—'}</td><td class="num">${money(x.dep || 0)}</td><td class="num">${money(x.ret || 0)}</td><td class="num">${calc != null ? money(calc) : '—'}</td><td class="num">${fin != null ? money(fin) : '—'}</td><td class="num${dif ? ' txt-riesgo' : ''}">${dif == null ? 'sin saldos' : Math.abs(dif) < 0.01 ? 'Cuadra' : money(dif)}</td></tr>`;
+    return `<tr><td class="c-mk">${marca(dif == null ? 'justificado' : Math.abs(dif) < 0.01 ? 'conciliado' : 'riesgo')}</td><td>${esc(etiquetaCuenta(x.cuenta))} ${chipTipoCta(x.cuenta)}</td><td><select class="inp inp-mini" data-chg="ctaTipo" data-id="${esc(x.cuenta.id)}" aria-label="Tipo de cuenta" title="Tarjeta de débito, tarjeta de crédito o cuenta de cheques">${opcionesTipoCta(x.cuenta.tipo || '')}</select></td><td class="num">${x.n || 0}</td><td class="num">${ini != null ? money(ini) : '—'}</td><td class="num">${money(x.dep || 0)}</td><td class="num">${money(x.ret || 0)}</td><td class="num">${calc != null ? money(calc) : '—'}</td><td class="num">${fin != null ? money(fin) : '—'}</td><td class="num${dif ? ' txt-riesgo' : ''}">${dif == null ? 'sin saldos' : Math.abs(dif) < 0.01 ? 'Cuadra' : money(dif)}</td></tr>`;
   }).join('')}</tbody></table></div>`;
-  let ms = todos.filter(m => (!F.cuenta || m.cuentaId === F.cuenta) && (!F.tipo || m.dir === F.tipo));
+  let ms = todos.filter(m => (!F.cuenta || m.cuentaId === F.cuenta) && (!F.tipo || m.dir === F.tipo) && (!F.tcta || ((ctaMap.get(m.cuentaId) || {}).tipo || 'x') === F.tcta));
+  const tiposHay = [...new Set(D.cuentas.map(c => c.tipo || 'x'))];
   if (F.q) { const q = F.q.toLowerCase(); ms = ms.filter(m => `${m.concepto || ''} ${m.referencia || ''} ${r2(m.monto).toFixed(2)}`.toLowerCase().includes(q)); }
   ms.sort((a, b) => a.fecha.localeCompare(b.fecha) || (a.orden ?? 0) - (b.orden ?? 0) || String(a.id).localeCompare(String(b.id)));
   const varias = D.cuentas.length > 1;
   h += `<div class="barra-filtros">${varias ? `<select class="inp" data-chg="movCuenta" aria-label="Cuenta"><option value="">Todas las cuentas</option>${D.cuentas.map(c => `<option value="${esc(c.id)}"${F.cuenta === c.id ? ' selected' : ''}>${esc(etiquetaCuenta(c))}</option>`).join('')}</select>` : ''}
+    ${tiposHay.length > 1 || F.tcta ? `<select class="inp" data-chg="movTcta" aria-label="Tipo de cuenta"><option value="">Débito, crédito y cheques</option>${tiposHay.map(t => `<option value="${t}"${F.tcta === t ? ' selected' : ''}>${t === 'x' ? 'Cuentas sin tipo definido' : 'Solo ' + TIPOS_CTA[t].toLowerCase()}</option>`).join('')}</select>` : ''}
     <select class="inp" data-chg="movTipo" aria-label="Tipo"><option value="">Depósitos y retiros</option><option value="abono"${F.tipo === 'abono' ? ' selected' : ''}>Solo depósitos</option><option value="cargo"${F.tipo === 'cargo' ? ' selected' : ''}>Solo retiros</option></select>
     <input class="inp" type="search" placeholder="Buscar concepto, referencia o monto (Enter)" value="${esc(F.q || '')}" data-chg="movBuscar" aria-label="Buscar">
     <label class="chk"><input type="checkbox" data-chg="selTodoDoc" data-grupo="mov"> Seleccionar todos</label><button class="btn btn-peligro" data-act="borrarMovsSel">${icono('basura')}Eliminar seleccionados</button></div>
-  ${ms.length ? `<div class="tabla-caja"><table class="tabla libro compacta"><thead><tr><th class="c-sel"></th><th class="c-mk"></th><th>Fecha</th><th>Concepto</th><th>Referencia</th>${varias ? '<th>Cuenta</th>' : ''}<th class="num">Retiros</th><th class="num">Depósitos</th><th class="num">Saldo</th><th class="c-acc"></th></tr></thead><tbody>${ms.map(m => `<tr><td class="c-sel"><input type="checkbox" class="sel-mov" value="${esc(m.id)}" aria-label="Seleccionar movimiento"></td><td class="c-mk">${marca(estadoMov(m))}</td><td>${fmtFecha(m.fecha)}</td><td>${esc(m.concepto || '')}${m.manual ? ' <small class="tenue">(capturado)</small>' : m.editado ? ' <small class="tenue">(editado)</small>' : ''}</td><td>${esc(m.referencia || '')}</td>${varias ? `<td>${esc(etiquetaCuenta(ctaMap.get(m.cuentaId)))}</td>` : ''}<td class="num">${m.dir === 'cargo' ? money(m.monto) : ''}</td><td class="num">${m.dir === 'abono' ? money(m.monto) : ''}</td><td class="num">${m.saldo != null ? money(m.saldo) : ''}</td><td class="c-acc"><button class="btn-ic" data-act="editarMov" data-id="${esc(m.id)}" title="Editar" aria-label="Editar movimiento">${icono('editar')}</button><button class="btn-ic peligro" data-act="borrarMov" data-id="${esc(m.id)}" title="Eliminar" aria-label="Eliminar movimiento">${icono('basura')}</button></td></tr>`).join('')}</tbody>
+  ${ms.length ? `<div class="tabla-caja"><table class="tabla libro compacta"><thead><tr><th class="c-sel"></th><th class="c-mk"></th><th>Fecha</th><th>Concepto</th><th>Referencia</th>${varias ? '<th>Cuenta</th>' : ''}<th class="num">Retiros</th><th class="num">Depósitos</th><th class="num">Saldo</th><th class="c-acc"></th></tr></thead><tbody>${ms.map(m => `<tr><td class="c-sel"><input type="checkbox" class="sel-mov" value="${esc(m.id)}" aria-label="Seleccionar movimiento"></td><td class="c-mk">${marca(estadoMov(m))}</td><td>${fmtFecha(m.fecha)}</td><td>${esc(m.concepto || '')}${m.manual ? ' <small class="tenue">(capturado)</small>' : m.editado ? ' <small class="tenue">(editado)</small>' : ''}</td><td>${esc(m.referencia || '')}</td>${varias ? `<td>${esc(etiquetaCuenta(ctaMap.get(m.cuentaId)))} ${chipTipoCta(ctaMap.get(m.cuentaId))}</td>` : ''}<td class="num">${m.dir === 'cargo' ? money(m.monto) : ''}</td><td class="num">${m.dir === 'abono' ? money(m.monto) : ''}</td><td class="num">${m.saldo != null ? money(m.saldo) : ''}</td><td class="c-acc"><button class="btn-ic" data-act="editarMov" data-id="${esc(m.id)}" title="Editar" aria-label="Editar movimiento">${icono('editar')}</button><button class="btn-ic peligro" data-act="borrarMov" data-id="${esc(m.id)}" title="Eliminar" aria-label="Eliminar movimiento">${icono('basura')}</button></td></tr>`).join('')}</tbody>
     <tfoot><tr class="total"><td colspan="${varias ? 6 : 5}">${ms.length} movimiento${ms.length === 1 ? '' : 's'}</td><td class="num">${money(sum(ms.filter(m => m.dir === 'cargo'), m => m.monto))}</td><td class="num">${money(sum(ms.filter(m => m.dir === 'abono'), m => m.monto))}</td><td colspan="2"></td></tr></tfoot></table></div>` : `<p class="tenue">${todos.length ? 'Ningún movimiento coincide con el filtro.' : `No hay movimientos en ${nombreMes(per)}. Carga el estado de cuenta en «Cargar archivos» o agrégalos aquí.`}</p>`}
   <p class="ayuda-campo">Si cambias la fecha, el monto, el tipo o la cuenta de un movimiento conciliado, su conciliación se deshace para que la revises de nuevo. Los movimientos capturados a mano se identifican en la lista.</p>`;
   return h;
 };
 CHG.movCuenta = el => { S.movF.cuenta = el.value; return render(); };
 CHG.movTipo = el => { S.movF.tipo = el.value; return render(); };
+CHG.movTcta = el => { S.movF.tcta = el.value; return render(); };
+CHG.ctaTipo = async el => {
+  const cu = await DB.get('cuentas', el.dataset.id); if (!cu) return;
+  cu.tipo = el.value; await DB.put('cuentas', cu); invalidar();
+  toast(el.value ? `Cuenta marcada como ${TIPOS_CTA[el.value].toLowerCase()}.` : 'Tipo de cuenta sin definir.');
+  return render();
+};
 CHG.movBuscar = el => { S.movF.q = el.value.trim(); return render(); };
 async function formMov(m) {
   const cuentas = await DB.by('cuentas', 'rfc', S.rfc), c = S.contribs.find(x => x.rfc === S.rfc) || {};
@@ -17985,6 +18133,7 @@ async function iniciar() {
   L69 = cfg.lista69b || null;
   if (/^\d{4}-\d{2}$/.test(cfg.ultimoPeriodo || '')) S.periodo = cfg.ultimoPeriodo;
   S.rfc = cfg.ultimoRfc || '';
+  S.filtroReg = cfg.filtroReg ?? 'auto';
   instalarEventos();
   await accesoIniciar();
   await recargarContribs();
