@@ -983,7 +983,7 @@ function completarConSaldos(movs, meta) {
   let prev = meta.saldoInicial ?? saldoInicialDerivado(movs), prevF = null, chunk = [];
   // un depósito no leído por el mismo importe de un pago reciente suele ser la devolución de un pago rebotado
   const pagoPrevio = (fecha, a) => movs.some(x => x.dir === 'cargo' && Math.abs(x.monto - a) < 0.009 && x.fecha <= fecha && Math.abs(daysBetween(x.fecha, fecha)) <= 15);
-  const nuevo = (fecha, dif) => ({ fecha, monto: Math.abs(dif), dir: dif > 0 ? 'abono' : 'cargo', concepto: dif > 0 && pagoPrevio(fecha, Math.abs(dif)) ? 'Devolución de pago rebotado (renglón no leído, calculado con los saldos)' : `Renglón no leído del estado de cuenta (${dif > 0 ? 'depósito' : 'retiro'} calculado con los saldos): escribe el concepto`, referencia: '', saldo: null, faltante: true, revisar: true });
+  const nuevo = (fecha, dif) => ({ fecha, monto: Math.abs(dif), dir: dif > 0 ? 'abono' : 'cargo', concepto: dif > 0 && pagoPrevio(fecha, Math.abs(dif)) ? 'Reintegro de pago no aplicado (renglón no leído, calculado con los saldos)' : `Renglón no leído del estado de cuenta (${dif > 0 ? 'depósito' : 'retiro'} calculado con los saldos): escribe el concepto`, referencia: '', saldo: null, faltante: true, revisar: true });
   const revisar = (arr, dif) => { const c = arr.filter(x => Math.abs(-2 * _sgn(x) - dif) < 0.015); return c.length ? c : null; };
   for (const m of movs) {
     chunk.push(m);
@@ -1015,9 +1015,15 @@ function completarConSaldos(movs, meta) {
   return diag;
 }
 /* Operaciones devueltas (rebote): un pago que no procedió y regresa con un depósito por el mismo importe */
-const RX_REBOTE = /\bdev(\.|olucion)? (x |de |por )?(la )?(op|oper|operacion|spei|transf|transferencia|pago|traspaso)\b|abono x dev|operacion (rechazada|devuelta)|\brechaz|reverso de (spei|transf|transferencia|pago)|\bdevuelt[oa]\b|motivo:? ?(excede|cuenta|beneficiario)|renglon no leido del estado de cuenta \(deposito/;
+const RX_REBOTE = /\bdev(\.|olucion)? (x |de |por )?(la )?(op|oper|operacion|spei|transf|transferencia|pago|traspaso)\b|abono x dev|operacion (rechazada|devuelta)|\brechaz|reverso de (spei|transf|transferencia|pago)|\bdevuelt[oa]\b|motivo:? ?(excede|cuenta|beneficiario)|renglon no leido del estado de cuenta \(deposito|reintegro de pago/;
 /** Una sola vez: en todos los contribuyentes, empareja los pagos rebotados ya guardados con su devolución para que no cuenten como ingreso */
 async function migrarRebotes(cfg) {
+  if (!cfg.migRebote2) {
+    const ms = (await DB.all('movs')).filter(m => /^devolucion de pago rebotado/.test(norm(m.concepto)));
+    for (const m of ms) m.concepto = String(m.concepto).replace(/^Devoluci[oó]n de pago rebotado/i, 'Reintegro de pago no aplicado');
+    if (ms.length) { await DB.putMany('movs', ms); invalidar(); }
+    await DB.setCfg('migRebote2', Date.now());
+  }
   if (cfg.migRebote1) return;
   const todos = await DB.all('movs'), cambios = [];
   const grupos = new Map();
@@ -1027,14 +1033,14 @@ async function migrarRebotes(cfg) {
     marcarRebotes(arr);
     for (const m of arr) if (m._par) {
       const o = { ...m, clase: 'rebote', claseAuto: true, parRebote: m._par.id };
-      if (/^renglon no leido del estado de cuenta/.test(norm(o.concepto))) o.concepto = 'Devolución de pago rebotado (renglón calculado con los saldos)';
+      if (/^renglon no leido del estado de cuenta/.test(norm(o.concepto))) o.concepto = 'Reintegro de pago no aplicado (renglón calculado con los saldos)';
       delete o._par; delete o.rebote; cambios.push(o);
     }
     for (const m of arr) { delete m._par; delete m.rebote; }
   }
   if (cambios.length) await DB.putMany('movs', cambios);
   await DB.setCfg('migRebote1', Date.now());
-  if (cambios.length) { invalidar(); toast(`Se identificaron ${cambios.length / 2 | 0} pago(s) rebotado(s) con su devolución en tus contribuyentes: ya no cuentan como ingreso ni gasto.`); await render(); }
+  if (cambios.length) { invalidar(); toast(`Se identificaron ${cambios.length / 2 | 0} pago(s) no aplicado(s) y reintegrado(s) por el banco en tus contribuyentes: ya no cuentan como ingreso ni gasto.`); await render(); }
 }
 function marcarRebotes(movs) {
   const nums = m => new Set((String(m.concepto || '') + ' ' + (m.referencia || '')).match(/\d{6,}/g) || []);
@@ -1655,7 +1661,7 @@ function reprocesarPropuesta(P) {
   const agreg = P.diag.filter(d => d.agregado).length;
   if (agreg) P.avisos.push(`Se agregaron ${agreg} renglón(es) que no se habían leído, calculados con los saldos impresos: revisa su concepto (ver «Por qué no cuadraba»).`);
   else if (P.diag.length) P.avisos.push(`Hay ${P.diag.length} tramo(s) donde el saldo impreso no coincide: ver «Por qué no cuadraba».`);
-  if (P.rebotes) P.avisos.push(`Se identificaron ${P.rebotes} operación(es) devuelta(s): pago y devolución por el mismo importe. Se guardarán como «Operación devuelta» y no cuentan como ingreso ni gasto.`);
+  if (P.rebotes) P.avisos.push(`Se identificaron ${P.rebotes} pago(s) no aplicado(s) y reintegrado(s) por el banco por el mismo importe. Se guardarán aparte y no cuentan como ingreso ni gasto (efecto neto cero).`);
   if (P.ctx.supuesto) P.avisos.push('No se encontró el periodo en el documento; revisa el año de las fechas.');
   P.cuadre = cuadreEstado(movs, meta);
   return P;
@@ -1724,7 +1730,7 @@ const CLASES = {
   prestamo: { nombre: 'Préstamo o crédito', grupo: 'noIngreso' },
   aportacion: { nombre: 'Aportación de socios o capital', grupo: 'noIngreso' },
   devolucion: { nombre: 'Devolución o reembolso', grupo: 'noIngreso' },
-  rebote: { nombre: 'Operación devuelta (pago rebotado y su devolución)', grupo: 'noIngreso' },
+  rebote: { nombre: 'Pago no aplicado y reintegrado por el banco (sin efecto en resultados)', grupo: 'noIngreso' },
   ingreso_mes_anterior: { nombre: 'Ingreso de un mes anterior (depositado después)', grupo: 'otroMes' },
   intereses: { nombre: 'Intereses bancarios', grupo: 'justificado' },
   comision: { nombre: 'Comisión bancaria', grupo: 'justificado' },
@@ -2783,38 +2789,30 @@ let _topVista = null;
 CHG.filtroReg = el => { S.filtroReg = el.value; DB.setCfg('filtroReg', el.value); pintarTop(); decorarFiltros(); };
 /* Barras de filtros con la marca (negro y dorado) y un fondo según la sección que se trabaja */
 (() => { try { const st = document.createElement('style'); st.textContent = `
-body{--ft1:#121212;--ft2:#24201A}
-body[data-vista=movimientos]{--ft1:#0D2236;--ft2:#173A5C}
-body[data-vista=conciliacion]{--ft1:#0B302F;--ft2:#145450}
-body[data-vista=impuestos],body[data-vista=ivames],body[data-vista=iva7],body[data-vista=saldos],body[data-vista=anualPM]{--ft1:#33101A;--ft2:#5A1B2C}
-body[data-vista=contabilidad],body[data-vista=razones],body[data-vista=equilibrio],body[data-vista=reportes],body[data-vista=informe],body[data-vista=r360]{--ft1:#16191E;--ft2:#2B3139}
-body[data-vista=contribuyentes],body[data-vista=cartera],body[data-vista=facturacion],body[data-vista=servicios],body[data-vista=envios]{--ft1:#24180C;--ft2:#3D2A15}
-body[data-vista=nomina],body[data-vista=nominaPF],body[data-vista=imss],body[data-vista=anualSS]{--ft1:#22122F;--ft2:#3B2152}
-body[data-vista=agapes]{--ft1:#10291A;--ft2:#1D4A2C}
-body[data-vista=plataformas]{--ft1:#15173D;--ft2:#272B68}
-.barra-filtros{position:relative;display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:14px 18px 14px 20px;margin:14px 0;border-radius:14px;background:linear-gradient(135deg,var(--ft1),var(--ft2));border:1px solid rgba(212,175,55,.55);box-shadow:0 8px 24px -12px rgba(0,0,0,.6),inset 0 1px 0 rgba(241,215,122,.2);overflow:hidden;color:#F6EBC8;transition:background .4s ease}
-.barra-filtros::before{content:"";position:absolute;inset:0 auto 0 0;width:4px;background:linear-gradient(#F1D77A,#B8902A)}
-.barra-filtros::after{content:"EA";position:absolute;right:16px;bottom:-20px;font:700 72px/1 Georgia,'Times New Roman',serif;letter-spacing:-5px;color:rgba(212,175,55,.09);pointer-events:none}
+:root{--ea-oro:#C9A227;--ea-oro2:#E9C96A;--ea-logo:url(data:image/png;base64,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)}
+.barra-filtros{position:relative;display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:12px 92px 12px 20px;margin:14px 0;border-radius:12px;background:linear-gradient(120deg,color-mix(in srgb,var(--ea-oro) 7%,var(--sheet)),var(--sheet) 65%);border:1px solid color-mix(in srgb,var(--ea-oro) 38%,var(--rule));box-shadow:0 4px 16px -10px color-mix(in srgb,var(--ink) 40%,transparent);overflow:hidden;color:var(--ink)}
+.barra-filtros::before{content:"";position:absolute;inset:0 auto 0 0;width:4px;background:linear-gradient(var(--ea-oro2),var(--ea-oro))}
+.barra-filtros::after{content:"";position:absolute;right:18px;top:50%;width:58px;height:47px;transform:translateY(-50%);background:linear-gradient(135deg,var(--ea-oro2),var(--ea-oro));opacity:.22;-webkit-mask:var(--ea-logo) center/contain no-repeat;mask:var(--ea-logo) center/contain no-repeat;pointer-events:none}
 .barra-filtros>*{position:relative;z-index:1}
-.barra-filtros .f-tit{display:inline-flex;align-items:center;gap:7px;font-size:11px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:#E9C96A;margin-right:6px;white-space:nowrap}
-.barra-filtros .f-tit svg{width:16px;height:16px}
-.barra-filtros .f-badge{background:#D4AF37;color:#141414;border-radius:999px;padding:2px 9px;font-size:10.5px;letter-spacing:.02em;text-transform:none;animation:fPulso .5s ease}
+.barra-filtros .f-tit{display:inline-flex;align-items:center;gap:7px;font-size:11px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:color-mix(in srgb,var(--ea-oro) 70%,var(--ink));margin-right:4px;white-space:nowrap}
+.barra-filtros .f-tit svg{width:15px;height:15px}
+.barra-filtros .f-badge{background:linear-gradient(135deg,var(--ea-oro2),var(--ea-oro));color:#141414;border-radius:999px;padding:2px 9px;font-size:10.5px;letter-spacing:.02em;text-transform:none;animation:fPulso .5s ease}
 @keyframes fPulso{0%{transform:scale(.6);opacity:0}70%{transform:scale(1.12)}100%{transform:scale(1);opacity:1}}
-.barra-filtros select.inp,.barra-filtros input.inp,.barra-filtros .buscar{background:rgba(0,0,0,.34);color:#F6EBC8;border:1px solid rgba(212,175,55,.45);border-radius:999px;padding:7px 15px;min-height:34px;transition:background .18s,border-color .18s,box-shadow .18s,transform .18s;cursor:pointer}
+.barra-filtros select.inp,.barra-filtros input.inp,.barra-filtros .buscar{background:var(--sheet);color:var(--ink);border:1px solid var(--rule2);border-radius:999px;padding:6px 14px;min-height:34px;transition:background .18s,border-color .18s,box-shadow .18s,transform .18s;cursor:pointer}
 .barra-filtros .buscar{display:inline-flex;align-items:center;gap:7px;cursor:text}
-.barra-filtros .buscar input{background:transparent;border:0;color:#F6EBC8;outline:none;min-width:180px}
-.barra-filtros .buscar svg{color:#E9C96A}
-.barra-filtros select.inp:hover,.barra-filtros input.inp:hover,.barra-filtros .buscar:hover{border-color:#F1D77A;box-shadow:0 0 0 3px rgba(212,175,55,.16);transform:translateY(-1px)}
-.barra-filtros select.inp:focus,.barra-filtros input.inp:focus,.barra-filtros .buscar:focus-within{outline:none;border-color:#F1D77A;box-shadow:0 0 0 3px rgba(212,175,55,.32)}
-.barra-filtros .f-on{background:linear-gradient(135deg,#F1D77A,#C9A227)!important;color:#141414!important;border-color:#F1D77A!important;font-weight:600;box-shadow:0 4px 14px -6px rgba(212,175,55,.8)}
+.barra-filtros .buscar input{background:transparent;border:0;color:var(--ink);outline:none;min-width:180px}
+.barra-filtros .buscar svg{color:var(--ea-oro)}
+.barra-filtros select.inp:hover,.barra-filtros input.inp:hover,.barra-filtros .buscar:hover{border-color:var(--ea-oro);box-shadow:0 0 0 3px color-mix(in srgb,var(--ea-oro) 16%,transparent);transform:translateY(-1px)}
+.barra-filtros select.inp:focus,.barra-filtros input.inp:focus,.barra-filtros .buscar:focus-within{outline:none;border-color:var(--ea-oro);box-shadow:0 0 0 3px color-mix(in srgb,var(--ea-oro) 30%,transparent)}
+.barra-filtros .f-on{background:linear-gradient(135deg,var(--ea-oro2),var(--ea-oro))!important;color:#141414!important;border-color:var(--ea-oro)!important;font-weight:600;box-shadow:0 4px 12px -6px color-mix(in srgb,var(--ea-oro) 80%,transparent)}
 .barra-filtros .buscar.f-on input,.barra-filtros .buscar.f-on svg{color:#141414}
-.barra-filtros option,.barra-filtros optgroup{color:#141414;background:#fff}
-.barra-filtros ::placeholder{color:rgba(246,235,200,.62)}
-.barra-filtros .chk{color:#F6EBC8}
+.barra-filtros option,.barra-filtros optgroup{color:var(--ink);background:var(--sheet)}
+.barra-filtros ::placeholder{color:var(--ink3)}
+.barra-filtros .chk{color:var(--ink2)}
 .barra-filtros .btn{border-radius:999px}
-.top .t-reg{color:#A8841F;font-weight:600}
-.top .t-reg select,.top .t-rfc select{border-radius:999px;border:1px solid rgba(212,175,55,.6);transition:box-shadow .18s,border-color .18s,background .18s}
-.top .t-reg select:hover,.top .t-rfc select:hover,.top .t-reg select:focus,.top .t-rfc select:focus{border-color:#C9A227;box-shadow:0 0 0 3px rgba(212,175,55,.2);outline:none}
+.top .t-reg{color:color-mix(in srgb,var(--ea-oro) 75%,var(--ink));font-weight:600}
+.top select.inp{border-radius:999px;border:1px solid color-mix(in srgb,var(--ea-oro) 55%,var(--rule));transition:box-shadow .18s,border-color .18s,background .18s}
+.top select.inp:hover,.top select.inp:focus{border-color:var(--ea-oro);box-shadow:0 0 0 3px color-mix(in srgb,var(--ea-oro) 20%,transparent);outline:none}
 .top select.f-on{background:linear-gradient(135deg,#F1D77A,#C9A227);color:#141414;border-color:#C9A227;font-weight:600}
 .top select.f-on option,.top select.f-on optgroup{background:#fff;color:#141414}
 .reb-caja{margin:18px 0;padding:4px 16px 12px;border:1px solid rgba(212,175,55,.55);border-left:4px solid #C9A227;border-radius:12px;background:color-mix(in srgb,#D4AF37 6%,transparent)}
@@ -3236,7 +3234,7 @@ VISTAS.conciliacion = async () => {
     <div><span class="c-et">${marca('pendiente')} Por identificar</span><b class="num ${R.pendiente ? 'txt-pend' : ''}">${moneyS(R.pendiente)}</b><small>${R.nPend} movimientos</small></div>
     <div class="c-av"><span class="c-et">Avance</span><div class="avance grande"><i style="width:${pct || 0}%"></i></div><small>${pct == null ? 'Sin movimientos' : pct + '% identificado'}</small></div>
   </section>`;
-  { const rb = D.movs.filter(m => m.periodo === S.periodo && m.clase === 'rebote' && m.dir === C.lado); if (rb.length) html += `<p class="conc-reb tenue">${marca('justificado')} No se consideran ${rb.length} ${esDep ? 'devolución(es)' : 'pago(s) devuelto(s)'} por ${moneyS(sum(rb, m => m.monto))} (operaciones devueltas). Se ven aparte en «Estados de cuenta».</p>`; }
+  { const rb = D.movs.filter(m => m.periodo === S.periodo && m.clase === 'rebote' && m.dir === C.lado); if (rb.length) html += `<p class="conc-reb tenue">${marca('justificado')} No se consideran ${rb.length} ${esDep ? 'reintegro(s) del banco' : 'pago(s) no aplicado(s)'} por ${moneyS(sum(rb, m => m.monto))}: son pagos que el banco no aplicó y reintegró, sin efecto en resultados. Se ven aparte en «Estados de cuenta».</p>`; }
   html += `<div class="pestanas" role="tablist">
     <button role="tab" class="pest${esDep ? ' activo' : ''}" aria-selected="${esDep}" data-act="concLado" data-v="abono">Depósitos contra CFDI emitidos ${nPendA ? `<span class="badge">${nPendA}</span>` : ''}</button>
     <button role="tab" class="pest${!esDep ? ' activo' : ''}" aria-selected="${!esDep}" data-act="concLado" data-v="cargo">Retiros contra CFDI recibidos ${nPendC ? `<span class="badge">${nPendC}</span>` : ''}</button></div>
@@ -3860,7 +3858,7 @@ function htmlCuadrePv() {
     <span><small>Saldo esperado</small><b class="num">${c.esperado != null ? money(c.esperado) : '—'}</b></span>
     <span><small>Saldo final ${c.finCalc ? '(último renglón)' : 'del documento'}</small><b class="num">${c.fin != null ? money(c.fin) : '—'}</b></span>
     <span class="pv-res">${c.cuadra == null ? 'Sin saldos para validar: revisa contra el documento' : c.cuadra ? 'Cuadra' : 'No cuadra por ' + moneyS(c.dif)}</span></div>
-    <p class="pv-cuenta">${incl.length} de ${P.movs.length} renglones se guardarán${P.movs.some(m => m.dup) ? ` <span class="sep">|</span> ${P.movs.filter(m => m.dup).length} ya estaban cargados y se desmarcaron` : ''}${P.movs.some(m => m.revisar) ? ` <span class="sep">|</span> <span class="txt-pend">${P.movs.filter(m => m.revisar).length} por revisar</span>` : ''}${P.movs.some(m => m._par) ? ` <span class="sep">|</span> ${P.movs.filter(m => m._par).length / 2 | 0} operación(es) devuelta(s)` : ''}</p>${htmlDiagPv(c)}`;
+    <p class="pv-cuenta">${incl.length} de ${P.movs.length} renglones se guardarán${P.movs.some(m => m.dup) ? ` <span class="sep">|</span> ${P.movs.filter(m => m.dup).length} ya estaban cargados y se desmarcaron` : ''}${P.movs.some(m => m.revisar) ? ` <span class="sep">|</span> <span class="txt-pend">${P.movs.filter(m => m.revisar).length} por revisar</span>` : ''}${P.movs.some(m => m._par) ? ` <span class="sep">|</span> ${P.movs.filter(m => m._par).length / 2 | 0} pago(s) no aplicado(s) y reintegrado(s)` : ''}</p>${htmlDiagPv(c)}`;
 }
 /** Explica por qué no cuadra: tramo entre saldos impresos donde está la diferencia y qué se hizo */
 function htmlDiagPv(c) {
@@ -3882,7 +3880,7 @@ function filaPv(m) {
   return `<tr data-k="${m.k}" class="${m.incluir ? '' : 'excluido'}${m.revisar ? ' revisar' : ''}">
     <td class="c-chk"><input type="checkbox" data-chg="pvIncluir" data-k="${m.k}"${m.incluir ? ' checked' : ''} aria-label="Incluir"></td>
     <td><input type="date" class="inp" data-chg="pvCampo" data-f="fecha" data-k="${m.k}" value="${m.fecha}" aria-label="Fecha"></td>
-    <td class="c-conc"><div class="pv-conc"><input class="inp" data-chg="pvCampo" data-f="concepto" data-k="${m.k}" value="${esc(m.concepto)}" aria-label="Concepto">${m.dup ? '<span class="chip">ya cargado</span>' : ''}${m.corregido ? '<span class="chip">corregido con saldo</span>' : ''}${m.faltante ? '<span class="chip chip-cta-credito">calculado con saldos</span>' : ''}${m._par ? `<span class="chip chip-cta-cheques" title="Pago que no procedió y su devolución por el mismo importe">${m.dir === 'cargo' ? 'pago devuelto' : 'devolución del pago'}</span>` : ''}${m.efectivo ? '<span class="chip chip-ef">efectivo</span>' : ''}</div></td>
+    <td class="c-conc"><div class="pv-conc"><input class="inp" data-chg="pvCampo" data-f="concepto" data-k="${m.k}" value="${esc(m.concepto)}" aria-label="Concepto">${m.dup ? '<span class="chip">ya cargado</span>' : ''}${m.corregido ? '<span class="chip">corregido con saldo</span>' : ''}${m.faltante ? '<span class="chip chip-cta-credito">calculado con saldos</span>' : ''}${m._par ? `<span class="chip chip-cta-cheques" title="Pago que el banco no aplicó y reintegró por el mismo importe">${m.dir === 'cargo' ? 'pago no aplicado' : 'reintegro del banco'}</span>` : ''}${m.efectivo ? '<span class="chip chip-ef">efectivo</span>' : ''}</div></td>
     <td><input class="inp num" inputmode="decimal" data-chg="pvCampo" data-f="cargo" data-k="${m.k}" value="${v('cargo')}" aria-label="Retiro"></td>
     <td><input class="inp num" inputmode="decimal" data-chg="pvCampo" data-f="abono" data-k="${m.k}" value="${v('abono')}" aria-label="Depósito"></td>
     <td class="num">${m.saldo != null ? money(m.saldo) : ''}</td>
@@ -5590,17 +5588,17 @@ function ordenRebotes(reb) {
 function htmlRebotes(reb, ctaMap, acciones) {
   if (!reb.length) return '';
   const L = ordenRebotes(reb), pag = r2(sum(L.filter(m => m.dir === 'cargo'), m => m.monto)), dev = r2(sum(L.filter(m => m.dir === 'abono'), m => m.monto)), np = L.filter(m => m.dir === 'cargo').length;
-  return `<section class="reb-caja"><h3 class="sub-h">${icono('deshacer')}Operaciones devueltas (rebotes) <span class="chip">${np} pago${np === 1 ? '' : 's'} devuelto${np === 1 ? '' : 's'}</span></h3>
-    <p class="ayuda-campo">Pagos que no procedieron y que el banco devolvió por el mismo importe. Se muestran aparte: no se consideran ingreso ni gasto y no entran en la conciliación. Sí cuentan en el cuadre de saldos del banco.</p>
-    <div class="tabla-caja"><table class="tabla libro compacta"><thead><tr><th>Fecha</th><th>Concepto</th><th>Cuenta</th><th class="num">Pago devuelto</th><th class="num">Devolución recibida</th>${acciones ? '<th class="c-acc"></th>' : ''}</tr></thead><tbody>${L.map(m => `<tr class="${m.dir === 'cargo' ? 'reb-ini' : 'reb-fin'}"><td>${fmtFecha(m.fecha)}</td><td>${esc(m.concepto || '')}${m.referencia ? ` <small class="tenue">Ref. ${esc(m.referencia)}</small>` : ''}</td><td>${esc(etiquetaCuenta(ctaMap.get(m.cuentaId)))}</td><td class="num">${m.dir === 'cargo' ? money(m.monto) : ''}</td><td class="num">${m.dir === 'abono' ? money(m.monto) : ''}</td>${acciones ? `<td class="c-acc">${m.dir === 'cargo' || !m.parRebote ? `<button class="btn-link" data-act="quitarRebote" data-id="${esc(m.id)}" title="Regresa el pago y su devolución a la conciliación">No es rebote</button>` : ''}</td>` : ''}</tr>`).join('')}</tbody>
-    <tfoot><tr class="total"><td colspan="3">Total ${Math.abs(pag - dev) < 0.01 ? '(se compensan: efecto cero)' : '<span class="txt-riesgo">(no se compensan: revisa)</span>'}</td><td class="num">${money(pag)}</td><td class="num">${money(dev)}</td>${acciones ? '<td></td>' : ''}</tr></tfoot></table></div></section>`;
+  return `<section class="reb-caja"><h3 class="sub-h">${icono('deshacer')}Pagos no aplicados y reintegrados por el banco <span class="chip">${np} pago${np === 1 ? '' : 's'} no aplicado${np === 1 ? '' : 's'}</span></h3>
+    <p class="ayuda-campo">Transferencias o pagos que el banco no aplicó al beneficiario (por ejemplo, por datos incorrectos de la cuenta destino o por exceder su límite) y que reintegró a la cuenta por el mismo importe. Como no hubo salida ni entrada real de recursos, no se registran como gasto ni como ingreso y no se concilian contra CFDI. Se muestran solo para que cuadre el saldo bancario: su efecto neto es cero.</p>
+    <div class="tabla-caja"><table class="tabla libro compacta"><thead><tr><th>Fecha</th><th>Concepto</th><th>Cuenta</th><th class="num">Cargo · pago no aplicado</th><th class="num">Abono · reintegro del banco</th>${acciones ? '<th class="c-acc"></th>' : ''}</tr></thead><tbody>${L.map(m => `<tr class="${m.dir === 'cargo' ? 'reb-ini' : 'reb-fin'}"><td>${fmtFecha(m.fecha)}</td><td>${esc(m.concepto || '')}${m.referencia ? ` <small class="tenue">Ref. ${esc(m.referencia)}</small>` : ''}</td><td>${esc(etiquetaCuenta(ctaMap.get(m.cuentaId)))}</td><td class="num">${m.dir === 'cargo' ? money(m.monto) : ''}</td><td class="num">${m.dir === 'abono' ? money(m.monto) : ''}</td>${acciones ? `<td class="c-acc">${m.dir === 'cargo' || !m.parRebote ? `<button class="btn-link" data-act="quitarRebote" data-id="${esc(m.id)}" title="Regresa el pago y el abono a la conciliación como movimientos normales">No es reintegro</button>` : ''}</td>` : ''}</tr>`).join('')}</tbody>
+    <tfoot><tr class="total"><td colspan="3">${Math.abs(pag - dev) < 0.01 ? 'Total · efecto neto en resultados: cero (cargos y abonos se compensan)' : 'Total · <span class="txt-riesgo">cargos y abonos no se compensan: revisa</span>'}</td><td class="num">${money(pag)}</td><td class="num">${money(dev)}</td>${acciones ? '<td></td>' : ''}</tr></tfoot></table></div></section>`;
 }
 ACT.quitarRebote = async el => {
   const m = await DB.get('movs', el.dataset.id); if (!m) return;
   const p = m.parRebote ? await DB.get('movs', m.parRebote) : null;
   const lim = x => { const o = { ...x }; delete o.clase; delete o.claseAuto; delete o.parRebote; o.noRebote = true; return o; };
   await DB.putMany('movs', [m, p].filter(Boolean).map(lim)); invalidar();
-  toast('El pago y su devolución regresaron a la conciliación.'); return render();
+  toast('El pago y el abono regresaron a la conciliación como movimientos normales.'); return render();
 };
 CHG.ctaTipo = async el => {
   const cu = await DB.get('cuentas', el.dataset.id); if (!cu) return;
@@ -15455,7 +15453,7 @@ function _mrHtml(D) {
   let h = `<article class="hoja-rep mr-hoja"><header class="rep-cab">${cfg.logo ? `<img src="${cfg.logo}" alt="" class="rep-logo">` : ''}<div><div class="rep-desp">${esc(cfg.despacho || 'Despacho contable')}</div><h2>${_mrTit()}${S.mr.soloDuda ? ' con aclaración pendiente' : ''}</h2><p>${esc(c.nombre)} <span class="sep">|</span> RFC ${esc(c.rfc)} <span class="sep">|</span> ${_mrPerTxt(R)}</p></div><div class="rep-fecha">Elaborado el ${fmtFecha(hoy)}</div></header>`;
   if (S.mr.nota) h += `<p class="mr-nota">${esc(S.mr.nota).replace(/\n/g, '<br>')}</p>`;
   // Resumen por banco
-  h += `<table class="tabla libro compacta mr-res"><thead><tr><th>Banco y cuenta</th><th class="num">Movimientos</th><th class="num">Saldo inicial</th><th class="num">Depósitos</th><th class="num">Retiros</th><th class="num">Saldo final</th>${dudas.length ? '<th class="num">Con duda</th>' : ''}</tr></thead><tbody>${B.map(x => `<tr><td>${esc(etiquetaCuenta(x.cu))}${x.cu.clabe ? `<br><small class="tenue">CLABE ····${esc(String(x.cu.clabe).slice(-4))}</small>` : ''}</td><td class="num">${x.n}</td><td class="num">${x.ini != null ? money(x.ini) : '—'}</td><td class="num">${money(x.dep)}</td><td class="num">${money(x.ret)}</td><td class="num">${x.fin != null ? money(x.fin) : '—'}</td>${dudas.length ? `<td class="num">${x.dudas || ''}</td>` : ''}</tr>${x.reb && x.reb.length ? `<tr class="mr-sub"><td colspan="${dudas.length ? 7 : 6}"><small>Además, operaciones devueltas (rebotes) mostradas aparte: pagos devueltos ${money(x.rbR)} y devoluciones ${money(x.rbD)}; no son ingreso ni gasto, pero sí forman parte del saldo.</small></td></tr>` : ''}`).join('')}</tbody>${B.length > 1 ? `<tfoot><tr class="total"><td>Total</td><td class="num">${sum(B, x => x.n)}</td><td></td><td class="num">${money(sum(B, x => x.dep))}</td><td class="num">${money(sum(B, x => x.ret))}</td><td></td>${dudas.length ? `<td class="num">${dudas.length}</td>` : ''}</tr></tfoot>` : ''}</table>`;
+  h += `<table class="tabla libro compacta mr-res"><thead><tr><th>Banco y cuenta</th><th class="num">Movimientos</th><th class="num">Saldo inicial</th><th class="num">Depósitos</th><th class="num">Retiros</th><th class="num">Saldo final</th>${dudas.length ? '<th class="num">Con duda</th>' : ''}</tr></thead><tbody>${B.map(x => `<tr><td>${esc(etiquetaCuenta(x.cu))}${x.cu.clabe ? `<br><small class="tenue">CLABE ····${esc(String(x.cu.clabe).slice(-4))}</small>` : ''}</td><td class="num">${x.n}</td><td class="num">${x.ini != null ? money(x.ini) : '—'}</td><td class="num">${money(x.dep)}</td><td class="num">${money(x.ret)}</td><td class="num">${x.fin != null ? money(x.fin) : '—'}</td>${dudas.length ? `<td class="num">${x.dudas || ''}</td>` : ''}</tr>${x.reb && x.reb.length ? `<tr class="mr-sub"><td colspan="${dudas.length ? 7 : 6}"><small>Además, pagos no aplicados y reintegrados por el banco (cuadro aparte): cargos ${money(x.rbR)} y reintegros ${money(x.rbD)}. No son gasto ni ingreso; solo forman parte del saldo bancario.</small></td></tr>` : ''}`).join('')}</tbody>${B.length > 1 ? `<tfoot><tr class="total"><td>Total</td><td class="num">${sum(B, x => x.n)}</td><td></td><td class="num">${money(sum(B, x => x.dep))}</td><td class="num">${money(sum(B, x => x.ret))}</td><td></td>${dudas.length ? `<td class="num">${dudas.length}</td>` : ''}</tr></tfoot>` : ''}</table>`;
   // Detalle por banco (columnas según el tipo de reporte)
   const AC = S.mr.tipo === 'abono' ? ['abono'] : S.mr.tipo === 'cargo' ? ['cargo'] : ['cargo', 'abono'], NC = 2 + AC.length + 3;
   const tot = L2 => AC.map(k => `<td class="num">${money(sum(L2.filter(z => z.dir === k), z => z.monto))}</td>`).join('');
