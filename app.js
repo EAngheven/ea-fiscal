@@ -981,7 +981,9 @@ function corregirConSaldos(movs, saldoIni) {
 function completarConSaldos(movs, meta) {
   const diag = [], ins = [];
   let prev = meta.saldoInicial ?? saldoInicialDerivado(movs), prevF = null, chunk = [];
-  const nuevo = (fecha, dif) => ({ fecha, monto: Math.abs(dif), dir: dif > 0 ? 'abono' : 'cargo', concepto: `Renglón no leído del estado de cuenta (${dif > 0 ? 'depósito' : 'retiro'} calculado con los saldos): escribe el concepto`, referencia: '', saldo: null, faltante: true, revisar: true });
+  // un depósito no leído por el mismo importe de un pago reciente suele ser la devolución de un pago rebotado
+  const pagoPrevio = (fecha, a) => movs.some(x => x.dir === 'cargo' && Math.abs(x.monto - a) < 0.009 && x.fecha <= fecha && Math.abs(daysBetween(x.fecha, fecha)) <= 15);
+  const nuevo = (fecha, dif) => ({ fecha, monto: Math.abs(dif), dir: dif > 0 ? 'abono' : 'cargo', concepto: dif > 0 && pagoPrevio(fecha, Math.abs(dif)) ? 'Devolución de pago rebotado (renglón no leído, calculado con los saldos)' : `Renglón no leído del estado de cuenta (${dif > 0 ? 'depósito' : 'retiro'} calculado con los saldos): escribe el concepto`, referencia: '', saldo: null, faltante: true, revisar: true });
   const revisar = (arr, dif) => { const c = arr.filter(x => Math.abs(-2 * _sgn(x) - dif) < 0.015); return c.length ? c : null; };
   for (const m of movs) {
     chunk.push(m);
@@ -1013,7 +1015,27 @@ function completarConSaldos(movs, meta) {
   return diag;
 }
 /* Operaciones devueltas (rebote): un pago que no procedió y regresa con un depósito por el mismo importe */
-const RX_REBOTE = /\bdev(\.|olucion)? (x |de |por )?(la )?(op|oper|operacion|spei|transf|transferencia|pago|traspaso)\b|abono x dev|operacion (rechazada|devuelta)|\brechaz|reverso de (spei|transf|transferencia|pago)|\bdevuelt[oa]\b|motivo:? ?(excede|cuenta|beneficiario)/;
+const RX_REBOTE = /\bdev(\.|olucion)? (x |de |por )?(la )?(op|oper|operacion|spei|transf|transferencia|pago|traspaso)\b|abono x dev|operacion (rechazada|devuelta)|\brechaz|reverso de (spei|transf|transferencia|pago)|\bdevuelt[oa]\b|motivo:? ?(excede|cuenta|beneficiario)|renglon no leido del estado de cuenta \(deposito/;
+/** Una sola vez: en todos los contribuyentes, empareja los pagos rebotados ya guardados con su devolución para que no cuenten como ingreso */
+async function migrarRebotes(cfg) {
+  if (cfg.migRebote1) return;
+  const todos = await DB.all('movs'), cambios = [];
+  const grupos = new Map();
+  for (const m of todos) { if (m.gid || (m.clase && !m.claseAuto)) continue; const k = m.rfc + '|' + (m.cuentaId || ''); if (!grupos.has(k)) grupos.set(k, []); grupos.get(k).push(m); }
+  for (const arr of grupos.values()) {
+    arr.sort((a, b) => a.fecha.localeCompare(b.fecha) || (a.orden ?? 0) - (b.orden ?? 0));
+    marcarRebotes(arr);
+    for (const m of arr) if (m._par) {
+      const o = { ...m, clase: 'rebote', claseAuto: true, parRebote: m._par.id };
+      if (/^renglon no leido del estado de cuenta/.test(norm(o.concepto))) o.concepto = 'Devolución de pago rebotado (renglón calculado con los saldos)';
+      delete o._par; delete o.rebote; cambios.push(o);
+    }
+    for (const m of arr) { delete m._par; delete m.rebote; }
+  }
+  if (cambios.length) await DB.putMany('movs', cambios);
+  await DB.setCfg('migRebote1', Date.now());
+  if (cambios.length) { invalidar(); toast(`Se identificaron ${cambios.length / 2 | 0} pago(s) rebotado(s) con su devolución en tus contribuyentes: ya no cuentan como ingreso ni gasto.`); await render(); }
+}
 function marcarRebotes(movs) {
   const nums = m => new Set((String(m.concepto || '') + ' ' + (m.referencia || '')).match(/\d{6,}/g) || []);
   const pares = [];
@@ -1272,6 +1294,9 @@ function lineasAMovs(lineas, ctx = {}, opt = {}) {
     else if (sig.length === 1) sig[0].tipo = 'importe';
     if (clusters.length) avisos.push('Las columnas de importes se dedujeron por su posición; confirma retiros y depósitos.');
   }
+  // importes de renglones cuyo concepto dice «saldo», «total», etc. (p. ej. «Excede límite de saldo»): se asignan a la columna de su posición
+  { const tolC = 2 * Math.max(2.5, 0.6 * hMed), tipadas = clusters.filter(c => c.tipo);
+    for (const c of cands) for (const t of c.L.toks) if (t.v != null && !t.cl) { const R = t.x + t.w, k = tipadas.find(k => Math.abs(R - k.R) <= tolC); if (k) t.cl = k; } }
   const anclaDia = principal && principal.anclas.find(a => a.tipo === 'dia');
   // 4) movimientos
   const movs = []; let ult = null, pend = null, cont = 0;
@@ -18134,6 +18159,7 @@ async function iniciar() {
   if (/^\d{4}-\d{2}$/.test(cfg.ultimoPeriodo || '')) S.periodo = cfg.ultimoPeriodo;
   S.rfc = cfg.ultimoRfc || '';
   S.filtroReg = cfg.filtroReg ?? 'auto';
+  setTimeout(() => { migrarRebotes(cfg).catch(e => console.error(e)); }, 2500);
   instalarEventos();
   await accesoIniciar();
   await recargarContribs();
