@@ -3012,10 +3012,11 @@ VISTAS.contribuyentes = async () => {
   <div class="barra-filtros"><label class="buscar">${icono('buscar')}<input type="search" placeholder="Buscar por RFC o nombre" data-inp="buscarContrib" aria-label="Buscar"></label>
   <select class="inp" data-chg="filtroRegLista" aria-label="Filtrar por régimen">${opcionesReg(S.filtroRegLista || '', false)}</select>
   <div class="cupo" title="Capacidad de la licencia"><div class="avance"><i style="width:${Math.round(100 * S.contribs.length / MAX_RFC)}%"></i></div><small>${MAX_RFC - S.contribs.length} lugares disponibles</small></div></div>
-  <div class="tabla-caja"><table class="tabla libro" id="tContrib"><thead><tr><th>RFC</th><th>Nombre o razón social</th><th>Tipo</th><th>Régimen</th><th>Cuentas bancarias</th><th class="c-acc">Acciones</th></tr></thead><tbody>
-  ${S.contribs.map(c => { const cs = nCu.get(c.rfc) || [], rs = regsContrib(c); return `<tr data-q="${esc(norm(c.rfc + ' ' + c.nombre))}" data-reg="${esc([...rs, tipoPersona(c.rfc) === 'Física' ? 'PF' : 'PM', rs.length ? '' : 'SR'].join(' ').trim())}"${S.filtroRegLista && !cumpleReg(c, [S.filtroRegLista]) ? ' hidden' : ''}>
+  <div class="tabla-caja"><table class="tabla libro" id="tContrib"><thead><tr><th>RFC</th><th>Nombre o razón social</th><th>Tipo</th><th>Regímenes</th><th>Actividades económicas</th><th>Cuentas bancarias</th><th class="c-acc">Acciones</th></tr></thead><tbody>
+  ${S.contribs.map(c => { const cs = nCu.get(c.rfc) || [], rs = regsContrib(c), acts = (c.actividades || []).filter(a => a && a.actividad); return `<tr data-q="${esc(norm(c.rfc + ' ' + c.nombre + ' ' + acts.map(a => a.actividad).join(' ')))}" data-reg="${esc([...rs, tipoPersona(c.rfc) === 'Física' ? 'PF' : 'PM', rs.length ? '' : 'SR'].join(' ').trim())}"${S.filtroRegLista && !cumpleReg(c, [S.filtroRegLista]) ? ' hidden' : ''}>
     <td class="rfc">${esc(c.rfc)}</td><td>${esc(c.nombre)}${c.demo ? ' <span class="chip">ejemplo</span>' : ''}</td><td>${tipoPersona(c.rfc)}</td>
-    <td>${c.regimen ? `<span title="${esc(REGIMENES[c.regimen] || '')}">${esc(c.regimen)} ${esc((REGIMENES[c.regimen] || '').slice(0, 34))}</span>` : '<span class="tenue">—</span>'}</td>
+    <td>${rs.length ? rs.map((r, i) => `<span class="chip${i === 0 && r === c.regimen ? ' chip-cta-debito' : ''}" title="${esc(REGIMENES[r] || '')}${i === 0 && r === c.regimen ? ' (principal)' : ''}">${esc(r)} ${esc((REGIMENES[r] || '').slice(0, 30))}</span>`).join(' ') : '<span class="tenue">—</span>'}</td>
+    <td>${acts.length ? acts.map(a => `<div class="act-l" style="font-size:12px;line-height:1.35"><span>${esc(a.actividad)}</span>${a.porcentaje !== '' && a.porcentaje != null ? ` <b>${+a.porcentaje} %</b>` : ''}</div>`).join('') : '<span class="tenue">Sin registrar</span>'}</td>
     <td>${cs.length ? cs.map(cu => `<span class="chip">${esc(etiquetaCuenta(cu))}${TIPOS_CTA[cu.tipo] ? ' · ' + TIPOS_CTA[cu.tipo] : ''}</span>`).join(' ') : '<span class="txt-pend">Sin cuentas</span>'}</td>
     <td class="c-acc"><button class="btn-ic" data-act="editarContrib" data-rfc="${esc(c.rfc)}" title="Editar datos y cuentas" aria-label="Editar">${icono('editar')}</button><button class="btn-ic" data-act="abrirRFC" data-rfc="${esc(c.rfc)}" title="Abrir conciliación" aria-label="Abrir conciliación">${icono('conciliacion')}</button><button class="btn-ic peligro" data-act="borrarContrib" data-rfc="${esc(c.rfc)}" title="Eliminar" aria-label="Eliminar">${icono('basura')}</button></td></tr>`; }).join('')}
   </tbody></table></div>`;
@@ -3042,16 +3043,24 @@ async function formContrib(c) {
   const cuentas = nuevo ? [] : await DB.by('cuentas', 'rfc', c.rfc);
   S.formCuentas = cuentas.map(x => ({ ...x }));
   S.formCats = (c.categorias || []).map(x => ({ ...x })); S.formCSF = null;
+  S.formActs = (c.actividades || []).map(x => ({ ...x }));
   abrirModal(`<div class="modal-cab"><h2>${nuevo ? 'Nuevo contribuyente' : 'Editar contribuyente'}</h2><button class="btn-ic" data-act="cerrarModal" aria-label="Cerrar">${icono('x')}</button></div>
   <div class="modal-cuerpo"><div class="form-grid">
     <label>RFC<input id="fRfc" class="inp mayus" maxlength="13" value="${esc(c.rfc)}" ${nuevo ? 'autofocus' : 'disabled'} data-inp="rfcInp" autocomplete="off" spellcheck="false"><small id="fRfcMsg" class="ayuda-campo">${nuevo ? '12 caracteres (moral) o 13 (física)' : tipoPersona(c.rfc)}</small></label>
     <label>Nombre o razón social<input id="fNombre" class="inp" value="${esc(c.nombre)}" ${nuevo ? '' : 'autofocus'}></label>
-    <label>Régimen fiscal<select id="fRegimen" class="inp"><option value="">Sin especificar</option>${Object.entries(REGIMENES).map(([k, v]) => `<option value="${k}"${k === c.regimen ? ' selected' : ''}>${k} — ${esc(v)}</option>`).join('')}</select></label>
+    <label>Régimen fiscal principal<select id="fRegimen" class="inp" data-chg="fRegPrinc"><option value="">Sin especificar</option>${Object.entries(REGIMENES).map(([k, v]) => `<option value="${k}"${k === c.regimen ? ' selected' : ''}>${k} — ${esc(v)}</option>`).join('')}</select></label>
     <label>Correo (opcional)<input id="fCorreo" class="inp" type="email" value="${esc(c.correo || '')}"></label>
     <label>Teléfono (opcional)<input id="fTel" class="inp" value="${esc(c.telefono || '')}"></label>
     <label class="ancho">Notas<textarea id="fNotas" class="inp" rows="2">${esc(c.notas || '')}</textarea></label>
     <div class="ancho"><label class="btn btn-sec">${icono('cargar')}Leer constancia de situación fiscal (PDF)<input type="file" accept=".pdf" data-chg="fCSF" hidden></label> <small id="fCSFres" class="ayuda-campo">${c.csf ? `Constancia leída el ${fmtFecha(c.csf.fecha)}. Puedes cargar una más reciente.` : 'Llena RFC, nombre y régimen, y registra sus obligaciones para el semáforo.'}</small></div>
   </div>
+  <h3 class="sub-h">Regímenes fiscales</h3>
+  <p class="ayuda-campo">Marca todos los regímenes que aparecen en su constancia de situación fiscal (por ejemplo, RESICO y Sueldos y salarios). El que elegiste arriba es el principal; los demás se muestran en el concentrado, en los reportes y en el semáforo de obligaciones.</p>
+  <div class="ob-regs" id="fRegsOtros">${Object.entries(REGIMENES).map(([k, v]) => `<label class="chk"><input type="checkbox" class="fRegOtro" value="${k}"${k === c.regimen || (c.regimenes || []).includes(k) ? ' checked' : ''}${k === c.regimen ? ' disabled' : ''}> ${k} ${esc(v)}</label>`).join('')}</div>
+  <h3 class="sub-h">Actividades económicas</h3>
+  <p class="ayuda-campo">Como aparecen en la constancia de situación fiscal, con el porcentaje de cada una; deben sumar 100 %. Se llenan solas al leer la constancia.</p>
+  <div class="tabla-caja"><table class="tabla compacta" id="tActForm"><thead><tr><th>Actividad económica</th><th class="num">Porcentaje</th><th>Fecha de inicio</th><th></th></tr></thead><tbody>${S.formActs.map(_filaAct).join('')}</tbody><tfoot><tr><td><b>Total</b></td><td class="num" id="fActTot"></td><td colspan="2"></td></tr></tfoot></table></div>
+  <button class="btn btn-sec" data-act="agregarActForm">${icono('mas')}Agregar actividad</button>
   <h3 class="sub-h">Cuentas bancarias</h3>
   <p class="ayuda-campo">Registra cada cuenta cuyos estados de cuenta vas a cargar. La CLABE ayuda a reconocer la cuenta automáticamente.</p>
   <div class="tabla-caja"><table class="tabla compacta" id="tCuentasForm"><thead><tr><th>Banco</th><th>Tipo</th><th>Número</th><th>CLABE</th><th>Alias</th><th>Moneda</th><th></th></tr></thead><tbody>${S.formCuentas.map(_filaCuenta).join('')}</tbody></table></div>
@@ -3065,7 +3074,27 @@ async function formContrib(c) {
   <div id="certsForm" data-rfc="${esc((c && c.rfc) || '')}">${tablaCerts((c && c.rfc) ? certsDe(S.contribs.find(x => x.rfc === c.rfc) || c).sort((a, b) => a.dias - b.dias) : [], false)}</div>
   ${(c && c.rfc) ? `<label class="btn btn-sec">${icono('cargar')}Cargar certificado (.cer)<input type="file" multiple accept=".cer,.crt,.pem" data-chg="cargarCerContrib" hidden></label>` : '<p class="ayuda-campo">Guarda primero al contribuyente para cargar sus certificados.</p>'}
   <div class="modal-pie"><button class="btn" data-act="cerrarModal">Cancelar</button><button class="btn btn-pri" data-act="guardarContrib" data-nuevo="${nuevo ? 1 : ''}">Guardar</button></div>`, { ancho: 900 });
+  _totActs();
 }
+/* Actividades económicas del contribuyente (constancia de situación fiscal): actividad, porcentaje y fecha de inicio */
+function _filaAct(a, i) {
+  return `<tr data-i="${i}"><td><input class="inp" data-f="actividad" value="${esc(a.actividad || '')}" placeholder="Ej. Servicios de contabilidad y auditoría" aria-label="Actividad económica"></td><td><input class="inp num" type="number" min="0" max="100" step="0.01" data-f="porcentaje" data-inp="actPct" value="${a.porcentaje == null || a.porcentaje === '' ? '' : esc(a.porcentaje)}" aria-label="Porcentaje"></td><td><input class="inp" type="date" data-f="inicio" value="${esc(a.inicio || '')}" aria-label="Fecha de inicio"></td><td><button class="btn-ic peligro" data-act="quitarActForm" data-i="${i}" aria-label="Quitar actividad" title="Quitar actividad">${icono('x')}</button></td></tr>`;
+}
+function _leerActsForm() {
+  return $$('#tActForm tbody tr').map(tr => ({ ...(S.formActs[+tr.dataset.i] || {}), actividad: $('[data-f="actividad"]', tr).value.trim(), porcentaje: $('[data-f="porcentaje"]', tr).value === '' ? '' : r2(+$('[data-f="porcentaje"]', tr).value), inicio: $('[data-f="inicio"]', tr).value }));
+}
+function _totActs() {
+  const td = $('#fActTot'); if (!td) return;
+  const A = _leerActsForm().filter(a => a.actividad), t = r2(sum(A, a => +a.porcentaje || 0));
+  td.textContent = A.length ? `${t} %` : '—'; td.className = 'num ' + (!A.length ? '' : Math.abs(t - 100) < 0.01 ? 'txt-ok' : 'txt-riesgo');
+}
+const _pintarActs = () => { const tb = $('#tActForm tbody'); if (tb) tb.innerHTML = S.formActs.map(_filaAct).join(''); _totActs(); };
+ACT.agregarActForm = () => { S.formActs = _leerActsForm(); S.formActs.push({ actividad: '', porcentaje: S.formActs.length ? '' : 100, inicio: '' }); _pintarActs(); const u = $$('#tActForm tbody tr').pop(); if (u) $('input', u).focus(); };
+ACT.quitarActForm = el => { S.formActs = _leerActsForm(); S.formActs.splice(+el.dataset.i, 1); _pintarActs(); };
+INP.actPct = () => _totActs();
+CHG.fRegPrinc = el => { for (const cb of $$('.fRegOtro')) { const era = cb.disabled; cb.disabled = cb.value === el.value; if (cb.disabled) cb.checked = true; else if (era) cb.checked = false; } };
+/** Actividades económicas del contribuyente en texto: «Actividad (60 %) · Actividad (40 %)» */
+function actividadesTxt(c) { return ((c && c.actividades) || []).filter(a => a && a.actividad).map(a => `${a.actividad}${a.porcentaje !== '' && a.porcentaje != null ? ` (${+a.porcentaje} %)` : ''}`).join(' · '); }
 function _filaCat(k, i) {
   return `<tr data-i="${i}"><td><input class="inp" data-f="nombre" value="${esc(k.nombre || '')}" placeholder="Ej. Venta de bicicletas" aria-label="Categoría"></td><td><input class="inp" data-f="palabras" value="${esc(k.palabras || '')}" placeholder="bicicleta, bici, rodada" aria-label="Palabras clave"></td><td><button class="btn-ic peligro" data-act="quitarCatForm" data-i="${i}" aria-label="Quitar categoría" title="Quitar categoría">${icono('x')}</button></td></tr>`;
 }
@@ -3113,7 +3142,11 @@ ACT.guardarContrib = async el => {
     if (cu.clabe && !clabeValida(cu.clabe)) { toast(`La CLABE ${cu.clabe} no es válida (revisa los 18 dígitos).`, 'error'); return; }
   }
   const previo = nuevo ? null : await DB.get('contribuyentes', rfc);
-  const c = { ...(previo || {}), rfc, nombre, regimen: $('#fRegimen').value, correo: $('#fCorreo').value.trim(), telefono: $('#fTel').value.trim(), notas: $('#fNotas').value.trim(), categorias: _leerCatsForm().filter(x => x.nombre).map(x => ({ id: x.id || uid('k'), nombre: x.nombre, palabras: x.palabras })), creado: previo ? previo.creado : Date.now() };
+  const acts = _leerActsForm().filter(a => a.actividad), totA = r2(sum(acts, a => +a.porcentaje || 0));
+  if (acts.some(a => a.porcentaje !== '' && (+a.porcentaje < 0 || +a.porcentaje > 100))) { toast('Cada porcentaje de actividad debe estar entre 0 y 100.', 'error'); return; }
+  if (acts.length && Math.abs(totA - 100) >= 0.01) toast(`Las actividades económicas suman ${totA} %; en la constancia deben sumar 100 %. Se guardan así, revísalas.`, 'info');
+  const regPrinc = $('#fRegimen').value, regOtros = $$('.fRegOtro').filter(x => x.checked && x.value !== regPrinc).map(x => x.value);
+  const c = { ...(previo || {}), rfc, nombre, regimen: regPrinc, regimenes: regOtros, actividades: acts.map(a => ({ actividad: a.actividad, porcentaje: a.porcentaje === '' ? '' : +a.porcentaje, inicio: a.inicio || '' })), correo: $('#fCorreo').value.trim(), telefono: $('#fTel').value.trim(), notas: $('#fNotas').value.trim(), categorias: _leerCatsForm().filter(x => x.nombre).map(x => ({ id: x.id || uid('k'), nombre: x.nombre, palabras: x.palabras })), creado: previo ? previo.creado : Date.now() };
   if (S.formCSF) { c.csf = S.formCSF; c.regimenes = [...new Set([...(c.regimenes || []), ...S.formCSF.regimenes.filter(r => !r.fin && r.clave && r.clave !== c.regimen).map(r => r.clave)])]; S.formCSF = null; }
   const anteriores = nuevo ? [] : await DB.by('cuentas', 'rfc', rfc);
   const quitadas = anteriores.filter(a => !cuentas.some(x => x.id === a.id));
@@ -4571,7 +4604,7 @@ VISTAS.impuestos = async () => {
   let est = estadoDecl(c, S.periodo);
   if ((est === 'pendiente' || est === 'calculada') && hoyISO() > P.vence) est = 'vencida';
   const acc = `<button class="btn" data-act="precierreExcel">${icono('descarga')}Exportar a Excel</button><button class="btn btn-pri" data-act="imprimir">${icono('imprimir')}Imprimir o guardar PDF</button>`;
-  let h = cabecera('Impuestos del mes (pre-cierre)', `${esc(c.nombre)} <span class="rfc">${esc(D.rfc)}</span> <span class="sep">|</span> ${nombreMesCap(S.periodo)} <span class="sep">|</span> ${c.regimen ? esc(c.regimen + ' ' + (REGIMENES[c.regimen] || '')) : '<span class="txt-pend">Régimen sin indicar</span>'}`, acc);
+  let h = cabecera('Impuestos del mes (pre-cierre)', `${esc(c.nombre)} <span class="rfc">${esc(D.rfc)}</span> <span class="sep">|</span> ${nombreMesCap(S.periodo)} <span class="sep">|</span> ${c.regimen || (c.regimenes || []).length ? esc(regimenTxt(c)) : '<span class="txt-pend">Régimen sin indicar</span>'}`, acc);
   h += `<section class="cinta">
     <div><span class="c-et">ISR del mes</span><b class="num${P.isrFavor > 0 ? ' txt-ok' : ''}">${P.isr ? moneyS(P.isrFavor > 0 ? P.isrFavor : P.isr.aPagar) : '—'}</b><small>${P.isr ? (P.isrFavor > 0 ? 'a favor' : 'a pagar') : 'no aplica en esta versión'}</small></div>
     <div><span class="c-et">IVA del mes</span><b class="num${P.iva.cargo < 0 ? ' txt-ok' : ''}">${moneyS(Math.abs(P.iva.cargo))}</b><small>${P.iva.cargo >= 0 ? 'a cargo' : 'a favor'}</small></div>
@@ -4656,7 +4689,8 @@ ACT.precierreExcel = async () => {
   const rows = _encabezadoXlsx('Pre-cierre de impuestos (cálculo preliminar)', D, S.periodo);
   const fila = (t, v, b) => rows.push([b ? xc.b(t) : t, b ? xc.mb(v) : xc.m(v)]);
   const tit = t => { rows.push([]); rows.push([xc.h(t), xc.h('Importe')]); };
-  rows.push([`Régimen: ${D.contrib.regimen || 'sin indicar'} ${REGIMENES[D.contrib.regimen] || ''}`]);
+  rows.push([`Régimen: ${regimenTxt(D.contrib)}`]);
+  if (actividadesTxt(D.contrib)) rows.push([`Actividades económicas: ${actividadesTxt(D.contrib)}`]);
   tit(P.isr ? P.isr.titulo : 'ISR');
   if (P.isr) for (const [t, v, x] of P.isr.lineas) { if (x === 'coef' || x === 'pct') rows.push([t, v]); else fila(t, v, x === 'total'); }
   else rows.push([P.notas[0]]);
@@ -7818,7 +7852,7 @@ ACT.obGuardarConfig = async el => {
   const ing = $('#obc_ingAnt').value; if (ing === '') delete c.oblig.ingAnt; else c.oblig.ingAnt = +ing;
   const ap = {}; $$('.obAp').forEach(s => { if (s.value === '1') ap[s.dataset.id] = true; else if (s.value === '0') ap[s.dataset.id] = false; }); c.oblig.aplica = ap;
   c.regimenes = $$('.obReg').filter(x => x.checked).map(x => x.value);
-  if (S.obCfg.csf) { c.csf = S.obCfg.csf; if (!c.regimen) { const r = c.csf.regimenes.find(r => !r.fin && r.clave && r.clave !== '605') || c.csf.regimenes.find(r => !r.fin && r.clave); if (r) { c.regimen = r.clave; c.regimenes = c.regimenes.filter(x => x !== r.clave); } } } else delete c.csf;
+  if (S.obCfg.csf) { c.csf = S.obCfg.csf; if ((c.csf.actividades || []).length) c.actividades = c.csf.actividades.map(a => ({ actividad: a.actividad, porcentaje: a.porcentaje, inicio: a.inicio })); if (!c.regimen) { const r = c.csf.regimenes.find(r => !r.fin && r.clave && r.clave !== '605') || c.csf.regimenes.find(r => !r.fin && r.clave); if (r) { c.regimen = r.clave; c.regimenes = c.regimenes.filter(x => x !== r.clave); } } } else delete c.csf;
   await guardarContribObj(c); cerrarModal(true); invalidar(); toast('Obligaciones del contribuyente guardadas.'); await render();
 };
 ACT.obExcel = () => {
@@ -7866,7 +7900,7 @@ async function leerCSF(file) {
   // Cada renglón de la tabla tiene una fecha de inicio; el texto partido en varias líneas se asigna a la fecha más cercana
   let xCol = 0;
   const filas = lin => {
-    lin = lin.filter(l => !(/^(regimen|descripcion de la obligacion|fecha inicio|descripcion vencimiento|pagina)/.test(norm(l.t)) && !tieneF(l.t)));
+    lin = lin.filter(l => !(/^(regimen|descripcion de la obligacion|fecha inicio|descripcion vencimiento|pagina|orden actividad|actividad economica porcentaje)/.test(norm(l.t)) && !tieneF(l.t)));
     const anc = lin.map((l, k) => tieneF(l.t) ? k : -1).filter(k => k >= 0); if (!anc.length) return [];
     const pre = anc[0], post = lin.length - 1 - anc[anc.length - 1], modo = pre === 0 ? 'arriba' : post === 0 ? 'abajo' : 'cerca';
     const grupos = new Map(anc.map(k => [k, []])), dsp = new Map(anc.map(k => [k, []])), d = l => xCol ? _une(l.its.filter(i => i.x < xCol)) : l.t;
@@ -7878,6 +7912,11 @@ async function leerCSF(file) {
     });
     return anc.map(k => { const txt = grupos.get(k).join(' '), fechas = [...txt.matchAll(RXF)].map(m => aIso(m[1], m[2], m[3])); return { texto: txt.replace(RXF, '').replace(/\s+/g, ' ').trim(), corto: dsp.get(k).join(' ').replace(RXF, '').replace(/\s+/g, ' ').trim(), inicio: fechas[0] || '', fin: fechas[1] || '' }; });
   };
+  // Actividades económicas: «Orden · Actividad económica · Porcentaje · Fecha inicio · Fecha fin»
+  const actividades = filas(seccion(/^actividades economicas:?/, /^regimenes:?|^obligaciones:?|^sus datos personales/)).map(r => {
+    const m = r.texto.match(/^(\d{1,2})\s+(.+?)\s+(\d{1,3}(?:\.\d+)?)\s*%?$/) || r.texto.match(/^(\d{1,2})?\s*(.+?)\s+(\d{1,3}(?:\.\d+)?)\s*%?$/);
+    return m ? { orden: +(m[1] || 0), actividad: m[2].trim(), porcentaje: Math.min(100, +m[3]), inicio: r.inicio, fin: r.fin } : { orden: 0, actividad: r.texto, porcentaje: '', inicio: r.inicio, fin: r.fin };
+  }).filter(a => a.actividad && !a.fin).sort((a, b) => a.orden - b.orden);
   const regimenes = filas(seccion(/^regimenes:?/, /^obligaciones:?|^sus datos personales/)).map(r => { const s = norm(r.texto); const m = CSF_REG.find(([rx]) => rx.test(s)); return { nombre: r.texto, clave: m ? m[1] : '', inicio: r.inicio, fin: r.fin }; }).filter(r => r.nombre);
   const secO = seccion(/^obligaciones:?/, /^(sus datos personales|cadena original|sello digital|contacto|actividades economicas)/);
   const cab = secO.find(l => /vencimiento/.test(norm(l.t))), iV = cab && cab.its.find(i => /vencimiento/.test(norm(i.str)));
@@ -7885,7 +7924,7 @@ async function leerCSF(file) {
   const obligaciones = filas(secO).map(r => ({ texto: (xCol ? r.corto : r.texto.replace(/A m[aá]s tardar.*$|Dentro de.*$|En el mes.*$|Conjuntamente.*$/i, '').trim()) || r.texto, completo: r.texto, inicio: r.inicio, fin: r.fin, ids: csfIdsObligacion(r.texto, pf) })).filter(r => r.texto);
   const oblIds = [...new Set(obligaciones.filter(x => !x.fin).flatMap(x => x.ids))];
   if (!rfcM && !regimenes.length) throw new Error('No parece una constancia de situación fiscal del SAT.');
-  return { fecha: _hoy(), archivo: file.name, rfc: rfcM ? rfcM[1] : '', nombre, cp: campo(/C[oó]digo Postal:?\s*(\d{5})/i), regimenes, obligaciones, oblIds };
+  return { fecha: _hoy(), archivo: file.name, rfc: rfcM ? rfcM[1] : '', nombre, cp: campo(/C[oó]digo Postal:?\s*(\d{5})/i), regimenes, actividades, obligaciones, oblIds };
 }
 
 /* --- 32-isn.js --- */
@@ -8922,8 +8961,11 @@ CHG.fCSF = async el => {
   if (nom && x.nombre && (!nom.value || rfcI.disabled === false)) nom.value = x.nombre;
   const regs = x.regimenes.filter(r => !r.fin && r.clave).map(r => r.clave), princ = regs.find(r => r !== '605') || regs[0];
   if (reg && princ && (!reg.value || !rfcI || !rfcI.disabled)) reg.value = princ;
+  if (reg) CHG.fRegPrinc(reg);
+  for (const cb of $$('.fRegOtro')) if (regs.includes(cb.value)) cb.checked = true;
+  if ((x.actividades || []).length) { S.formActs = x.actividades.map(a => ({ actividad: a.actividad, porcentaje: a.porcentaje, inicio: a.inicio })); _pintarActs(); }
   S.formCSF = x;
-  const box = $('#fCSFres'); if (box) box.innerHTML = `${marca('conciliado')} Constancia leída: ${esc(regs.map(r => r + ' ' + (REGIMENES[r] || '')).join('; ') || 'sin régimen identificado')} · ${x.obligaciones.filter(o => !o.fin).length} obligación(es). Se guardará con el contribuyente.`;
+  const box = $('#fCSFres'); if (box) box.innerHTML = `${marca('conciliado')} Constancia leída: ${esc(regs.map(r => r + ' ' + (REGIMENES[r] || '')).join('; ') || 'sin régimen identificado')} · ${(x.actividades || []).length} actividad(es) económica(s) · ${x.obligaciones.filter(o => !o.fin).length} obligación(es). Revisa los regímenes y actividades marcados y guarda.`;
 };
 // Contabilidad: aviso de si el contribuyente está obligado a enviar la contabilidad electrónica
 const _vistaCbOrig = VISTAS.contabilidad;
@@ -10159,6 +10201,7 @@ CHG.faSubir = async el => {
           const dom = ['Nombre de Vialidad', 'Número Exterior', 'Número Interior', 'Nombre de la Colonia', 'Nombre del Municipio o Demarcación Territorial', 'Nombre de la Entidad Federativa'].map(e => (t.match(new RegExp(e.replace(/ú/g, '[uú]').replace(/ó/g, '[oó]') + ':?\\s*(.+?)(?=\\s+(Tipo de Vialidad|Nombre de|Número|N[uú]mero|Entre Calle|Y Calle|Correo|Tel|Código|C[oó]digo|$))', 'i')) || [])[1]).filter(Boolean).map(s => s.trim()).filter(s => s.length < 80);
           if (dom.length && !F.domicilio) F.domicilio = [...dom, x.cp ? 'C.P. ' + x.cp : ''].filter(Boolean).join(', ');
           c.csf = { ...(c.csf || {}), fecha: _hoy(), archivo: file.name, rfc: x.rfc, nombre: x.nombre, cp: x.cp, regimenes: x.regimenes, obligaciones: x.obligaciones };
+          if ((x.actividades || []).length) c.actividades = x.actividades.map(a => ({ actividad: a.actividad, porcentaje: a.porcentaje, inicio: a.inicio }));
           const nuevos = x.regimenes.filter(r => !r.fin && r.clave && r.clave !== c.regimen).map(r => r.clave); if (nuevos.length) c.regimenes = [...new Set([...(c.regimenes || []), ...nuevos])];
           await guardarContribObj(c);
         }
@@ -16106,7 +16149,7 @@ async function r3PaqueteArmar(rfc, per) {
   const IX = r3Indice(D, per); let P = null, calc = null; try { P = precierre(D, per); calc = montosPrecierre(P); } catch (e) { /* sin cálculo */ }
   const pres = presentacionesDe(c, per), u = pres[pres.length - 1], e = flujoMes(D, per, 'emitido'), g = flujoMes(D, per, 'recibido');
   const fila = (t, v) => `<tr><td>${t}</td><td class="n">${money(v)}</td></tr>`;
-  let h = `<h1>Resumen fiscal de ${nombreMes(per)}</h1><p class="s">${esc(c.nombre)} · RFC ${esc(c.rfc)} · régimen ${esc(c.regimen || '')} ${esc(REGIMENES[c.regimen] || '')}</p>`;
+  let h = `<h1>Resumen fiscal de ${nombreMes(per)}</h1><p class="s">${esc(c.nombre)} · RFC ${esc(c.rfc)} · régimen ${esc(regimenTxt(c))}${actividadesTxt(c) ? ` · actividades: ${esc(actividadesTxt(c))}` : ''}</p>`;
   h += `<h2>Ingresos y gastos del mes (según CFDI cobrados y pagados)</h2><table>${fila('Ingresos cobrados (sin IVA)', e.ing)}${fila('IVA trasladado cobrado', e.iva)}${fila('Gastos pagados (sin IVA)', g.ing)}${fila('IVA acreditable pagado', g.iva)}</table>`;
   if (calc) h += `<h2>Impuestos del mes</h2><table><tr><th>Concepto</th><th class="n">Calculado</th><th class="n">Declarado</th></tr>${CONC_DECL.filter(([k]) => +calc[k] || (u && +((u.montos || {})[k]))).map(([k, t]) => `<tr><td>${t}</td><td class="n">${money(calc[k] || 0)}</td><td class="n">${u ? money((u.montos || {})[k] || 0) : '—'}</td></tr>`).join('')}</table>`;
   h += `<p>${u ? `Declaración presentada el ${fmtFecha(u.fecha)}${u.oper ? `, número de operación ${esc(u.oper)}` : ''}.` : 'La declaración del mes aún no está registrada como presentada.'}</p>`;
@@ -16179,7 +16222,7 @@ VISTAS.r360 = async () => {
   if (!S.contribs.length) return cabecera('Revisión fiscal 360', '') + sinContrib('la revisión fiscal 360');
   if (S.r3.constancia) return r3VistaConstancia();
   const D = await datos(), c = D.contrib || contribDe(S.rfc);
-  const sub = `${esc(c.nombre)} <span class="rfc">${esc(c.rfc)}</span> <span class="sep">|</span> ${esc(REGIMENES[c.regimen] || c.regimen || 'régimen sin indicar')}`;
+  const sub = `${esc(c.nombre)} <span class="rfc">${esc(c.rfc)}</span> <span class="sep">|</span> ${esc(regimenTxt(c))}`;
   const acc = `<button class="btn" data-act="r3Asistente">${icono('chat')}Asistente</button><button class="btn" data-act="imprimir">${icono('imprimir')}Imprimir</button>`;
   let h = cabecera('Revisión fiscal 360', sub, acc) + _r3Tabs();
   const f = { indice: r3VIndice, ejercicios: r3VEjercicios, decl: r3VDecl, iva: r3VIva, ret: r3VRet, rfc: r3VRfc, boveda: r3VBoveda, legajo: r3VLegajo, paquete: r3VPaquete }[S.r3.tab] || r3VIndice;
@@ -16393,7 +16436,7 @@ ACT.r3Legajo = async () => {
     const anio = an ? +an : _r3Anio(), hoy = new Date().getFullYear(), ej = []; for (let y = hoy; y >= hoy - 5; y--) ej.push(r3Ejercicio(D, y));
     if (S.r3.legRep.resumen) {
       const IX = r3Indice(D, S.periodo);
-      let h = `<h1>Resumen fiscal del contribuyente</h1><p class="s">${esc(c.nombre)} · RFC ${esc(c.rfc)} · ${esc(REGIMENES[c.regimen] || c.regimen || '')}</p>`;
+      let h = `<h1>Resumen fiscal del contribuyente</h1><p class="s">${esc(c.nombre)} · RFC ${esc(c.rfc)} · ${esc(regimenTxt(c))}${actividadesTxt(c) ? ` · actividades: ${esc(actividadesTxt(c))}` : ''}</p>`;
       if (IX) h += `<h2>Índice 360 de ${nombreMes(S.periodo)}: ${IX.total} / 100 (${r3Grado(IX.total)[1]})</h2><table>${IX.comps.map(x => `<tr><td><b>${esc(x.t)}</b><br><span class="s">${esc(x.det)}</span></td><td class="n">${x.pts} / ${x.max}</td></tr>`).join('')}</table>`;
       h += `<h2>Revisión por ejercicio</h2><table><tr><th>Ejercicio</th><th class="n">Ingresos CFDI</th><th class="n">Gastos CFDI</th><th>Facultades del SAT (art. 67 CFF)</th><th>Puntos de atención</th></tr>${ej.map(r => `<tr><td>${r.anio}</td><td class="n">${money(r.ingresos)}</td><td class="n">${money(r.egresos)}</td><td>${r.cad.extinta ? 'Extinguidas' : 'Vigentes'} · ${r.cad.extinta ? 'desde' : 'hasta'} ${fmtFecha(r.cad.vence)}</td><td>${r.puntos.map(p => esc(p[1])).join('<br>') || 'Sin observaciones'}</td></tr>`).join('')}</table>`;
       files.push({ name: '01_Resumen_fiscal.html', data: _r3HtmlDoc('Resumen fiscal', h), cat: 'Reporte' });
@@ -16751,7 +16794,7 @@ function infHtml(D, I) {
   const fila = (t, a, b, cls) => `<tr${cls ? ` class="${cls}"` : ''}><td>${t}</td><td class="num">${_infN(a)}</td><td class="num">${Ea || b != null ? _infN(b) : '—'}</td><td class="num">${_infVar(a, b)}</td></tr>`;
   const thR = `<thead><tr><th>Concepto</th><th class="num">${alcT}</th><th class="num">${alcA}</th><th class="num">Var.</th></tr></thead>`;
   let h = `<article class="hoja-rep inf">`;
-  h += `<header class="inf-cab"><div><h1>Informe ejecutivo</h1><p class="inf-sub">${esc(_infAlcTxt(I).replace(/^./, s => s.toUpperCase()))}</p></div><div class="inf-cli"><b>${esc(c.nombre)}</b><span>RFC ${esc(c.rfc)} · Régimen ${esc(c.regimen || '')}</span><span>${esc(REGIMENES[c.regimen] || '')}</span><span class="tenue">Emitido el ${fmtFecha(hoyISO())}</span></div></header>`;
+  h += `<header class="inf-cab"><div><h1>Informe ejecutivo</h1><p class="inf-sub">${esc(_infAlcTxt(I).replace(/^./, s => s.toUpperCase()))}</p></div><div class="inf-cli"><b>${esc(c.nombre)}</b><span>RFC ${esc(c.rfc)}</span><span>Régimen: ${esc(regimenTxt(c))}</span>${actividadesTxt(c) ? `<span>Actividades: ${esc(actividadesTxt(c))}</span>` : ''}<span class="tenue">Emitido el ${fmtFecha(hoyISO())}</span></div></header>`;
   // 1. Indicadores
   h += _infH('1', 'Indicadores del periodo') + `<div class="inf-kpis">
     <div><span>Ingresos</span><b>${_infN(E.ingresos)}</b><small>${_infVar(E.ingresos, Ea && Ea.ingresos)} vs ${anioA}</small></div>
@@ -17101,7 +17144,7 @@ S.flu = { alc: 'acum', det: '' };
 function seccionFlujoCb(D) {
   const c = D.contrib, per = S.periodo, alc = S.flu.alc, [desde] = _infRango(per, alc), I = fluIndirecto(D, per, alc), R = fluDirecto(D, desde, per), BK = fluBancos(D, per);
   const alcT = alc === 'acum' ? `Enero a ${MESES[+per.slice(5) - 1]} ${per.slice(0, 4)}` : nombreMesCap(per), dEfe = r2(I.efeF - I.efeI);
-  const N = v => _infN(v), f2 = v => { const x = r2(v) || 0; return x < 0 ? `(${money(-x)})` : money(x); }, cab = (t, sub) => `<header class="inf-cab"><div><h1>${t}</h1><p class="inf-sub">${esc(sub)} · cifras en pesos</p></div><div class="inf-cli"><b>${esc(c.nombre)}</b><span>RFC ${esc(c.rfc)}</span><span>${esc(REGIMENES[c.regimen] || '')}</span><span class="tenue">Emitido el ${fmtFecha(hoyISO())}</span></div></header>`;
+  const N = v => _infN(v), f2 = v => { const x = r2(v) || 0; return x < 0 ? `(${money(-x)})` : money(x); }, cab = (t, sub) => `<header class="inf-cab"><div><h1>${t}</h1><p class="inf-sub">${esc(sub)} · cifras en pesos</p></div><div class="inf-cli"><b>${esc(c.nombre)}</b><span>RFC ${esc(c.rfc)}</span><span>${esc(regimenTxt(c))}</span><span class="tenue">Emitido el ${fmtFecha(hoyISO())}</span></div></header>`;
   const fila = (t, v, cls = '', extra = '') => `<tr class="${cls}"><td>${t}</td><td class="num">${f2(v)}</td>${extra}</tr>`;
   const pie = (efeF, dif) => `${fila('<b>Incremento (disminución) neto de efectivo</b>', r2(efeF - I.efeI - dif), 'inf-tot')}${fila('Efectivo al inicio del periodo', I.efeI)}${fila(`<b>Efectivo al cierre de ${MESES[+per.slice(5) - 1]}</b>`, r2(efeF - dif), 'inf-tot')}${fila('<span class="tenue">Diferencia contra el saldo de efectivo en libros</span>', dif, Math.abs(dif) >= 0.01 ? 'flu-mal' : '')}`;
   const firmas = () => { const fm = (typeof MEC !== 'undefined' && MEC.nombre) ? `${MEC.nombre}${MEC.titulo ? ' · ' + MEC.titulo : ''}` : (S.cfg.responsable || ''); return `<div class="inf-firmas flu-firmas"><div><span>${esc(fm)}</span><small>Elaboró</small></div><div><span>&nbsp;</span><small>Revisó</small></div><div><span>${esc(c.nombre)}</span><small>Recibí de conformidad</small></div></div>`; };
@@ -17234,7 +17277,7 @@ VISTAS.ivames = async () => {
   const fol = x => { const t = `<span class="mono">${esc(String(x.c.uuid || '').slice(0, 8))}</span>${x.c.serie || x.c.folio ? ` <small>${esc([x.c.serie, x.c.folio].filter(Boolean).join('-'))}</small>` : ''}`; return x.c.id ? `<button class="iva-lnk" data-act="verCfdi" data-id="${esc(x.c.id)}" title="Ver el desglose completo de la factura">${t}</button>${x.cp && x.cp.id ? `<br><button class="iva-lnk iva-cp" data-act="verCfdi" data-id="${esc(x.cp.id)}" title="Ver el complemento de pago">complemento ${esc(String(x.cp.uuid || '').slice(0, 8))}</button>` : ''}` : t; };
   let h = cabecera('Desglose del IVA', `${esc(c.nombre)} <span class="rfc">${esc(c.rfc)}</span> <span class="sep">|</span> ${nombreMesCap(per)}`, `<button class="btn" data-act="nav" data-v="impuestos">Impuestos del mes</button><button class="btn" data-act="ivaExcel">${icono('descargar')}Excel</button><button class="btn btn-pri" data-act="ivaImprimir">${icono('imprimir')}Imprimir o guardar PDF</button>`);
   const cuadraT = Math.abs(G.t.iva - (iv.trasladado || 0)) < 0.02, cuadraA = Math.abs(G.a.iva - (iv.acredTotal || 0)) < 0.02;
-  h += `<article class="hoja-rep inf iva-rep"><header class="inf-cab"><div><h1>Determinación del IVA</h1><p class="inf-sub">${esc(nombreMesCap(per))} · base flujo de efectivo · cifras en pesos</p></div><div class="inf-cli"><b>${esc(c.nombre)}</b><span>RFC ${esc(c.rfc)}</span><span>${esc(REGIMENES[c.regimen] || '')}</span><span class="tenue">Emitido el ${fmtFecha(hoyISO())}</span></div></header>`;
+  h += `<article class="hoja-rep inf iva-rep"><header class="inf-cab"><div><h1>Determinación del IVA</h1><p class="inf-sub">${esc(nombreMesCap(per))} · base flujo de efectivo · cifras en pesos</p></div><div class="inf-cli"><b>${esc(c.nombre)}</b><span>RFC ${esc(c.rfc)}</span><span>${esc(regimenTxt(c))}</span><span class="tenue">Emitido el ${fmtFecha(hoyISO())}</span></div></header>`;
   // 1. Determinación (orden de la declaración)
   const R = rdSAT, fR = v => { const x = R(v); return x < 0 ? `(${fmtSAT(-x)})` : fmtSAT(x); };
   const rT = R(G.t.iva), rRet = R(G.t.ivaRet), rAcr = R(iv.acreditable ?? G.a.iva), rFav = R(iv.favor || 0), rCargo = (iv.noAcred && iv.cargo === 0) ? Math.max(0, rT - rRet - rAcr - rFav) : rT - rRet - rAcr - rFav;
@@ -17838,7 +17881,7 @@ VISTAS.anualPM = async () => {
   if (!_esPM(c) || !['601', '626'].includes(String(c.regimen || ''))) return h + `<div class="aviso">${marca('pendiente')}<div>Esta sección es para personas morales del régimen general (601) o del RESICO de personas morales (626). ${esc(c.nombre)} tiene el régimen ${esc(c.regimen || 'sin indicar')}.</div></div>`;
   h += tabsHtml(PM_TABS, S.pm.tab, 'pmTab');
   const R = anualPM(D, y), A = _anualCfg(c, y), k = (n, v, o) => adm ? _pmInp(`fiscal.anualPM.${y}.${n}`, v, o) : money(v || 0);
-  const cab = (t, sub) => `<header class="inf-cab"><div><h1>${t}</h1><p class="inf-sub">${esc(sub)} · cifras en pesos</p></div><div class="inf-cli"><b>${esc(c.nombre)}</b><span>RFC ${esc(c.rfc)}</span><span>${esc(REGIMENES[c.regimen] || '')}</span><span class="tenue">Emitido el ${fmtFecha(hoyISO())}</span></div></header>`;
+  const cab = (t, sub) => `<header class="inf-cab"><div><h1>${t}</h1><p class="inf-sub">${esc(sub)} · cifras en pesos</p></div><div class="inf-cli"><b>${esc(c.nombre)}</b><span>RFC ${esc(c.rfc)}</span><span>${esc(regimenTxt(c))}</span><span class="tenue">Emitido el ${fmtFecha(hoyISO())}</span></div></header>`;
   const fila = (t, v, cls = '', extra = '') => `<tr class="${cls}"><td>${t}</td><td class="num">${extra}</td><td class="num">${_pmF(v)}</td></tr>`;
   const aviso = R.parcial ? `<p class="inf-pie flu-mal">Cálculo preliminar con información hasta ${R.ult ? nombreMesCap(R.ult) : 'sin datos'}: el ejercicio aún no está completo.</p>` : '';
   const T = S.pm.tab;
