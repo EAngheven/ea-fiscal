@@ -1394,6 +1394,61 @@ function lineasAMovs(lineas, ctx = {}, opt = {}) {
   return { movs, meta, avisos, encabezados: bloques.length };
 }
 
+/* ---------- Tarjetas de crédito: movimientos regulares, compras a meses sin intereses y saldos del periodo ---------- */
+const _TC_F = '(\\d{1,2}[-/. ](?:ene|feb|mar|abr|may|jun|jul|ago|sep|set|oct|nov|dic)[a-z]*\\.?[-/. ]\\d{2,4}|\\d{1,2}/\\d{1,2}/\\d{2,4})';
+const RX_TC_MOV = new RegExp('^\\s*' + _TC_F + '(?:\\s+' + _TC_F + ')?\\s+(.+?)\\s*([+\\-−])?\\s*\\$?\\s*(\\d{1,3}(?:,\\d{3})*\\.\\d{2})\\s*(-|cr)?\\s*$', 'i');
+const RX_TC_MSIROW = new RegExp('^\\s*' + _TC_F + '\\s+(.+?)\\s+\\$?\\s*(\\d{1,3}(?:,\\d{3})*\\.\\d{2})\\s+\\$?\\s*(\\d{1,3}(?:,\\d{3})*\\.\\d{2})(?:\\s+\\$?\\s*(\\d{1,3}(?:,\\d{3})*\\.\\d{2}))?\\s+0*(\\d{1,2})\\s*de\\s*0*(\\d{1,2})\\b', 'i');
+const RX_TC_REG = /^(desglose de )?cargos,? abonos y compras regulares|^movimientos (del periodo|regulares)|^detalle de (movimientos|cargos y abonos)|^cargos y abonos( del periodo)?\s*$/;
+const RX_TC_MSI = /^(compras y cargos diferidos a meses|compras a meses|(compras|cargos) diferid)/;
+const RX_TC_FIN = /^(total (de )?(cargos|abonos)|atencion de quejas|notas aclaratorias|glosario|mensajes (importantes|adicionales)|programas de beneficios|saldo sobre el que|distribucion de tu ultimo pago|este documento es una representacion)/;
+const RX_TC_PAGO = /su abono|\bpago\b.*gracias|gracias por su pago|pago recibido|abono a (la )?tarjeta|bonificacion|devolucion|reembolso|cancelacion de compra/;
+const _cuotaMsi = s => { const m = norm(s).match(/\b0*(\d{1,2}) de 0*(\d{1,2})\b/); return m && +m[1] >= 1 && +m[1] <= +m[2] && +m[2] <= 48 ? { n: +m[1], de: +m[2] } : null; };
+const _numTC = s => +String(s).replace(/,/g, '');
+function esEdoTarjeta(lineas) { const n = lineas.filter(l => l.page <= 2).map(l => l.n).join(' '); return /tarjeta de credito/.test(n) && /pago para no generar intereses|pago minimo|limite de credito|fecha limite de pago/.test(n); }
+/** Estado de cuenta de tarjeta de crédito → movimientos. Compras y cargos = retiros; pagos a la tarjeta = depósitos; saldos en negativo (adeudo). */
+function tarjetaAMovs(lineas) {
+  const movs = [], msi = [], meta = {};
+  const hayReg = lineas.some(L => RX_TC_REG.test(L.n));
+  let sec = hayReg ? null : 'reg';
+  for (const L of lineas) {
+    const n = L.n, txt = String(L.text || '').replace(/\s+/g, ' ').trim();
+    if (RX_TC_MSI.test(n)) { sec = 'msi'; continue; }
+    if (RX_TC_REG.test(n)) { sec = 'reg'; continue; }
+    if (RX_TC_FIN.test(n)) { sec = hayReg ? null : 'reg'; continue; }
+    if (!sec) continue;
+    if (sec === 'msi') {
+      const m = txt.match(RX_TC_MSIROW); if (!m) continue;
+      const fecha = parseFecha(m[1]); if (!fecha) continue;
+      msi.push({ fecha, concepto: m[2].trim(), original: _numTC(m[3]), pendiente: _numTC(m[4]), pago: m[5] ? _numTC(m[5]) : null, n: +m[6], de: +m[7] });
+      continue;
+    }
+    const m = txt.match(RX_TC_MOV); if (!m) continue;
+    const fecha = parseFecha(m[1]); if (!fecha) continue;
+    const concepto = m[3].replace(/\s+/g, ' ').trim(), monto = r2(_numTC(m[5]));
+    if (!monto || !concepto) continue;
+    let signo = m[4] ? (m[4] === '+' ? 1 : -1) : m[6] ? -1 : 0;
+    if (!signo) signo = RX_TC_PAGO.test(norm(concepto)) ? -1 : 1;
+    const mov = { fecha, concepto, referencia: '', monto, dir: signo < 0 ? 'abono' : 'cargo', saldo: null, page: L.page, revisar: false };
+    const cu = _cuotaMsi(concepto); if (cu && mov.dir === 'cargo') mov.msiCuota = cu.n + ' de ' + cu.de;
+    movs.push(mov);
+  }
+  // compra a meses del periodo (1.ª mensualidad): se registra por su monto total para conciliarla con su CFDI PUE, con su financiamiento (mismo importe, no es ingreso)
+  for (const x of msi) if (x.n === 1 && x.original > 0) {
+    const base = { fecha: x.fecha, referencia: '', monto: r2(x.original), saldo: null, revisar: false, noRebote: true };
+    movs.push({ ...base, concepto: `Compra a ${x.de} meses sin intereses: ${x.concepto} (monto total, se concilia con su CFDI)`, dir: 'cargo', msiCompra: true });
+    movs.push({ ...base, concepto: `Financiamiento a ${x.de} meses sin intereses de la compra ${x.concepto} (no es ingreso)`, dir: 'abono', msiFin: true });
+  }
+  const todo = lineas.map(l => String(l.text || '')).join('\n');
+  const val = rx => { const m = todo.match(rx); return m ? _numTC(m[1]) : null; };
+  const ant = val(/adeudo del periodo anterior[^\d$]{0,12}\$?\s*(\d{1,3}(?:,\d{3})*\.\d{2})/i) ?? val(/saldo (?:del periodo |al corte )?anterior[^\d$]{0,12}\$?\s*(\d{1,3}(?:,\d{3})*\.\d{2})/i);
+  const fin = val(/saldo cargos regulares[^\d$]{0,12}\$?\s*(\d{1,3}(?:,\d{3})*\.\d{2})/i) ?? val(/pago para no generar\s+intereses\s*:?\s*\d?\s+\$?\s*(\d{1,3}(?:,\d{3})*\.\d{2})/i);
+  if (ant != null) meta.saldoInicial = -ant;
+  if (fin != null) meta.saldoFinal = -fin;
+  const avisos = ['Tarjeta de crédito: las compras y cargos se leen como retiros y los pagos a la tarjeta como depósitos; los saldos aparecen en negativo porque son adeudo.'];
+  if (movs.some(m => m.msiCompra)) avisos.push('Se agregó cada compra a meses sin intereses del periodo por su monto total (para conciliarla con su CFDI PUE) y su financiamiento por el mismo importe (no es ingreso). Las mensualidades «N de M» no son gasto nuevo: se clasifican como amortización de la compra a meses.');
+  return { movs, meta, msi, avisos, tarjeta: true, encabezados: hayReg ? 1 : 0 };
+}
+
 /* ---------- Datos del estado de cuenta: saldos, periodo, RFC, CLABE ---------- */
 const RX_MONTO_TXT = /\(?-?\$?\s?\d{1,3}(?:,\d{3})*\.\d{2}-?\)?/;
 function _fechasEnTexto(s) {
@@ -1467,6 +1522,7 @@ function metaDeLineas(lineas, ocr = false) {
   if (cl) meta.clabe = cl.d;
   m = nt.match(/(?:no\.?|num\.?|numero|n°|#)\s*(?:de\s*)?(?:la\s*)?cuenta\s*:?\s*([\dx*][\dx* -]{4,24}\d)/);
   if (m) meta.cuenta = m[1].replace(/[^\dx*]/g, '');
+  if (!meta.cuenta) { m = nt.match(/numero de (?:la )?tarjeta\s*:?\s*((?:\d[\s-]?){15,16})/); if (m) meta.cuenta = m[1].replace(/\D/g, ''); }
   meta.banco = detectarBanco(p1.slice(0, 25).map(l => l.text).join(' '), p1.map(l => l.text).join(' '), meta.clabe);
   meta.tipoCuenta = tipoCuentaDeTexto(n1);
   return meta;
@@ -1634,13 +1690,18 @@ function _ctxDe(meta, nombre, anioForzado) {
 /** Vuelve a calcular los movimientos de una propuesta (tras cambiar año, hoja o columnas). */
 function reprocesarPropuesta(P) {
   let r;
-  if (P.lineas) r = lineasAMovs(P.lineas, P.ctx, { ocr: P.fuente === 'ocr' });
+  if (P.lineas) {
+    r = lineasAMovs(P.lineas, P.ctx, { ocr: P.fuente === 'ocr' });
+    if (P.meta.tipoCuenta === 'credito' || esEdoTarjeta(P.lineas)) { const t = tarjetaAMovs(P.lineas); if (t.movs.length) r = t; }
+  }
   else if (P.hojas) {
     const rows = P.hojas[P.hoja].rows;
     r = P.map ? tablaAMovs(rows, P.fila, P.map, P.ctx) : { movs: [], meta: {} };
     r.avisos = P.map ? [] : ['No se encontraron columnas de fecha e importes. Indica abajo qué columna es cada dato.'];
   } else r = { movs: (P.movsBase || []).map(m => ({ ...m })), meta: {}, avisos: [] };
   const meta = { ...P.meta };
+  P.tarjeta = !!r.tarjeta; P.msi = r.msi || [];
+  if (r.tarjeta) { meta.tipoCuenta = P.meta.tipoCuenta = 'credito'; if (r.meta.saldoInicial != null) meta.saldoInicial = r.meta.saldoInicial; if (r.meta.saldoFinal != null) meta.saldoFinal = r.meta.saldoFinal; }
   if (meta.saldoInicial == null && r.meta.saldoInicial != null) meta.saldoInicial = r.meta.saldoInicial;
   if (meta.saldoFinal == null && r.meta.saldoFinal != null) meta.saldoFinal = r.meta.saldoFinal;
   const movs = r.movs.filter(m => m.fecha && m.monto > 0);
@@ -1731,6 +1792,7 @@ const CLASES = {
   aportacion: { nombre: 'Aportación de socios o capital', grupo: 'noIngreso' },
   devolucion: { nombre: 'Devolución o reembolso', grupo: 'noIngreso' },
   rebote: { nombre: 'Pago no aplicado y reintegrado por el banco (sin efecto en resultados)', grupo: 'noIngreso' },
+  msi: { nombre: 'Compra a meses sin intereses: mensualidad o financiamiento (el gasto se reconoce completo con su CFDI)', grupo: 'noIngreso' },
   ingreso_mes_anterior: { nombre: 'Ingreso de un mes anterior (depositado después)', grupo: 'otroMes' },
   intereses: { nombre: 'Intereses bancarios', grupo: 'justificado' },
   comision: { nombre: 'Comisión bancaria', grupo: 'justificado' },
@@ -1742,8 +1804,8 @@ const CLASES = {
   gasto_sin_cfdi: { nombre: 'Gasto sin factura', grupo: 'riesgo' }
 };
 const CLASES_LADO = {
-  abono: ['traspaso', 'prestamo', 'aportacion', 'devolucion', 'rebote', 'intereses', 'ingreso_mes_anterior', 'otro', 'ingreso_sin_cfdi'],
-  cargo: ['traspaso', 'prestamo', 'comision', 'impuestos', 'nomina', 'efectivo', 'devolucion', 'rebote', 'intereses', 'otro', 'gasto_sin_cfdi']
+  abono: ['traspaso', 'prestamo', 'aportacion', 'devolucion', 'rebote', 'msi', 'intereses', 'ingreso_mes_anterior', 'otro', 'ingreso_sin_cfdi'],
+  cargo: ['traspaso', 'prestamo', 'comision', 'impuestos', 'nomina', 'efectivo', 'devolucion', 'rebote', 'msi', 'intereses', 'otro', 'gasto_sin_cfdi']
 };
 const JUST_CFDI = {
   por_cobrar: 'Pendiente de cobro o pago',
@@ -3893,7 +3955,13 @@ function htmlCuadrePv() {
     <span><small>Saldo esperado</small><b class="num">${c.esperado != null ? money(c.esperado) : '—'}</b></span>
     <span><small>Saldo final ${c.finCalc ? '(último renglón)' : 'del documento'}</small><b class="num">${c.fin != null ? money(c.fin) : '—'}</b></span>
     <span class="pv-res">${c.cuadra == null ? 'Sin saldos para validar: revisa contra el documento' : c.cuadra ? 'Cuadra' : 'No cuadra por ' + moneyS(c.dif)}</span></div>
-    <p class="pv-cuenta">${incl.length} de ${P.movs.length} renglones se guardarán${P.movs.some(m => m.dup) ? ` <span class="sep">|</span> ${P.movs.filter(m => m.dup).length} ya estaban cargados y se desmarcaron` : ''}${P.movs.some(m => m.revisar) ? ` <span class="sep">|</span> <span class="txt-pend">${P.movs.filter(m => m.revisar).length} por revisar</span>` : ''}${P.movs.some(m => m._par) ? ` <span class="sep">|</span> ${P.movs.filter(m => m._par).length / 2 | 0} pago(s) no aplicado(s) y reintegrado(s)` : ''}</p>${htmlDiagPv(c)}`;
+    <p class="pv-cuenta">${incl.length} de ${P.movs.length} renglones se guardarán${P.movs.some(m => m.dup) ? ` <span class="sep">|</span> ${P.movs.filter(m => m.dup).length} ya estaban cargados y se desmarcaron` : ''}${P.movs.some(m => m.revisar) ? ` <span class="sep">|</span> <span class="txt-pend">${P.movs.filter(m => m.revisar).length} por revisar</span>` : ''}${P.movs.some(m => m._par) ? ` <span class="sep">|</span> ${P.movs.filter(m => m._par).length / 2 | 0} pago(s) no aplicado(s) y reintegrado(s)` : ''}</p>${htmlDiagPv(c)}${htmlMsiPv()}`;
+}
+/** Compras a meses sin intereses que trae el estado de cuenta de la tarjeta (informativo) */
+function htmlMsiPv() {
+  const L = (S.pv.P && S.pv.P.msi) || [];
+  if (!L.length) return '';
+  return `<details class="pv-diag" open><summary><b>Compras a meses sin intereses</b> <span class="tenue">(${L.length}) · saldo pendiente ${money(sum(L, x => x.pendiente || 0))}</span></summary><div class="tabla-caja"><table class="tabla compacta"><thead><tr><th>Fecha</th><th>Descripción</th><th class="num">Monto original</th><th class="num">Saldo pendiente</th><th class="num">Mensualidad</th><th>Núm. de pago</th><th>Tratamiento</th></tr></thead><tbody>${L.map(x => `<tr><td>${fmtFecha(x.fecha)}</td><td>${esc(x.concepto)}</td><td class="num">${money(x.original)}</td><td class="num">${money(x.pendiente || 0)}</td><td class="num">${x.pago != null ? money(x.pago) : '—'}</td><td>${x.n} de ${x.de}</td><td>${x.n === 1 ? 'Compra del periodo: se agrega por su monto total y su financiamiento' : 'Compra de un periodo anterior: solo corre su mensualidad'}</td></tr>`).join('')}</tbody></table></div></details>`;
 }
 /** Explica por qué no cuadra: tramo entre saldos impresos donde está la diferencia y qué se hizo */
 function htmlDiagPv(c) {
@@ -3915,7 +3983,7 @@ function filaPv(m) {
   return `<tr data-k="${m.k}" class="${m.incluir ? '' : 'excluido'}${m.revisar ? ' revisar' : ''}">
     <td class="c-chk"><input type="checkbox" data-chg="pvIncluir" data-k="${m.k}"${m.incluir ? ' checked' : ''} aria-label="Incluir"></td>
     <td><input type="date" class="inp" data-chg="pvCampo" data-f="fecha" data-k="${m.k}" value="${m.fecha}" aria-label="Fecha"></td>
-    <td class="c-conc"><div class="pv-conc"><input class="inp" data-chg="pvCampo" data-f="concepto" data-k="${m.k}" value="${esc(m.concepto)}" aria-label="Concepto">${m.dup ? '<span class="chip">ya cargado</span>' : ''}${m.corregido ? '<span class="chip">corregido con saldo</span>' : ''}${m.faltante ? '<span class="chip chip-cta-credito">calculado con saldos</span>' : ''}${m._par ? `<span class="chip chip-cta-cheques" title="Pago que el banco no aplicó y reintegró por el mismo importe">${m.dir === 'cargo' ? 'pago no aplicado' : 'reintegro del banco'}</span>` : ''}${m.efectivo ? '<span class="chip chip-ef">efectivo</span>' : ''}</div></td>
+    <td class="c-conc"><div class="pv-conc"><input class="inp" data-chg="pvCampo" data-f="concepto" data-k="${m.k}" value="${esc(m.concepto)}" aria-label="Concepto">${m.dup ? '<span class="chip">ya cargado</span>' : ''}${m.corregido ? '<span class="chip">corregido con saldo</span>' : ''}${m.faltante ? '<span class="chip chip-cta-credito">calculado con saldos</span>' : ''}${m._par ? `<span class="chip chip-cta-cheques" title="Pago que el banco no aplicó y reintegró por el mismo importe">${m.dir === 'cargo' ? 'pago no aplicado' : 'reintegro del banco'}</span>` : ''}${m.efectivo ? '<span class="chip chip-ef">efectivo</span>' : ''}${m.msiCuota ? `<span class="chip chip-cta-credito" title="Mensualidad de una compra a meses: no es gasto nuevo, el gasto se reconoce completo con el CFDI de la compra">mensualidad MSI ${esc(m.msiCuota)}</span>` : ''}${m.msiCompra ? '<span class="chip chip-cta-credito" title="Compra a meses por su monto total: concíliala con su CFDI PUE">compra a MSI</span>' : ''}${m.msiFin ? '<span class="chip chip-cta-cheques" title="Financiamiento de la tarjeta por la compra a meses: no es ingreso">financiamiento MSI</span>' : ''}</div></td>
     <td><input class="inp num" inputmode="decimal" data-chg="pvCampo" data-f="cargo" data-k="${m.k}" value="${v('cargo')}" aria-label="Retiro"></td>
     <td><input class="inp num" inputmode="decimal" data-chg="pvCampo" data-f="abono" data-k="${m.k}" value="${v('abono')}" aria-label="Depósito"></td>
     <td class="num">${m.saldo != null ? money(m.saldo) : ''}</td>
@@ -3927,7 +3995,7 @@ function htmlAsistente() {
   const rfcsDoc = (P.meta.rfcs || []).filter(r => !RFC_PUBLICO.test(r));
   const otro = rfcsDoc.length && !rfcsDoc.includes(S.pv.rfc) ? rfcsDoc.map(r => S.contribs.find(c => c.rfc === r)).find(Boolean) : null;
   const banco = P.meta.banco || 'otro';
-  const term = (P.meta.clabe || P.meta.cuenta || '').replace(/\D/g, '').slice(-4);
+  const term = ((P.meta.tipoCuenta === 'credito' && P.meta.cuenta) || P.meta.clabe || P.meta.cuenta || '').replace(/\D/g, '').slice(-4);
   const periodoDoc = P.meta.periodo ? `${fmtFecha(P.meta.periodo.ini)} al ${fmtFecha(P.meta.periodo.fin)}` : 'No encontrado';
   const anioActual = P.ctx && P.ctx.year ? +P.ctx.year : new Date().getFullYear();
   const colNom = j => { const h = P.hojas && P.fila >= 0 ? (P.hojas[P.hoja].rows[P.fila] || [])[j] : null; return `Col. ${String.fromCharCode(65 + (j % 26))}${j >= 26 ? Math.floor(j / 26) : ''}${h ? ': ' + String(h).slice(0, 24) : ''}`; };
@@ -4027,6 +4095,15 @@ ACT.pvGuardar = async () => {
   }
   const regs = movs.map((m, i) => ({ id: uid('m'), rfc: D.rfc, cuentaId, lote: lote.id, fecha: m.fecha, periodo: m.fecha.slice(0, 7), concepto: m.concepto || '(sin concepto)', referencia: m.referencia || '', monto: r2(m.monto), dir: m.dir, saldo: m.saldo ?? null, efectivo: !!m.efectivo && m.dir === 'abono', revisar: !!m.revisar, orden: i }));
   movs.forEach((m, i) => { const j = m._par ? movs.indexOf(m._par) : -1; if (j >= 0) Object.assign(regs[i], { clase: 'rebote', claseAuto: true, parRebote: regs[j].id }); });
+  if (P.tarjeta) movs.forEach((m, i) => {
+    if (regs[i].clase) return;
+    const nc = norm(m.concepto || '');
+    if (m.msiCuota || m.msiFin) Object.assign(regs[i], { clase: 'msi', claseAuto: true });
+    else if (m.msiCompra) regs[i].msiCompra = true;
+    else if (m.dir === 'abono' && /su abono|\bpago\b.*gracias|gracias por su pago|pago recibido/.test(nc)) Object.assign(regs[i], { clase: 'traspaso', claseAuto: true });
+    else if (m.dir === 'cargo' && /^(interes|iva (por|de) interes)/.test(nc)) Object.assign(regs[i], { clase: 'intereses', claseAuto: true });
+    else if (m.dir === 'cargo' && /^(comision|anualidad|iva (por|de) comision)/.test(nc)) Object.assign(regs[i], { clase: 'comision', claseAuto: true });
+  });
   await DB.put('lotes', lote);
   await DB.putMany('movs', regs);
   const pers = [...new Set(regs.map(r => r.periodo))].sort();
