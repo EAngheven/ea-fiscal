@@ -7536,7 +7536,7 @@ const PAR_DEF = {
     formato: 'Anexo 24 de la RMF: estándar de los archivos XML del catálogo de cuentas, la balanza de comprobación y las pólizas (versión 1.3). Se envían por el Buzón Tributario.',
     urls: [['https://www.diputados.gob.mx/LeyesBiblio/pdf/CFF.pdf', 'Código Fiscal de la Federación (Cámara de Diputados)'], ['https://www.diputados.gob.mx/LeyesBiblio/regley/Reg_CFF.pdf', 'Reglamento del Código Fiscal de la Federación'], ['https://dof.gob.mx/2025/SHCP/SHCP_281225_01.pdf', 'Resolución Miscelánea Fiscal 2026 (DOF 28/12/2025)'], ['https://www.sat.gob.mx/minisitio/NormatividadRMFyRGCE/documentos2026/rmf/anexos/Anexo_24_RMF2026-13012026.pdf', 'Anexo 24 de la RMF 2026 (SAT)'], ['https://www.sat.gob.mx/', 'Portal del SAT: Buzón Tributario y contabilidad electrónica']]
   },
-  cartera: { diaPago: 10, venceMes: 'siguiente', excelentePunt: 90, buenoPunt: 70, morosoCargos: 3, morosoDias: 60, descuentoBuen: 10, minCargos: 3 },
+  cartera: { diaPago: 31, diaCorte: 10, aumentoSug: 5, venceMes: 'siguiente', excelentePunt: 90, buenoPunt: 70, morosoCargos: 3, morosoDias: 60, descuentoBuen: 10, minCargos: 3 },
   servicios: {
     ivaPct: 16, vigencia: 15, retIsr: 10, retIva: 10.6667,
     tiers: [{ hasta: 30, f: 1 }, { hasta: 100, f: 1.35 }, { hasta: 250, f: 1.8 }, { hasta: 500, f: 2.5 }, { hasta: 0, f: 3.5 }],
@@ -8051,15 +8051,23 @@ S.ca = { q: '', filtro: '', orden: 'saldo' };
 const CA_CLASE = { excelente: ['sem-verde', 'Cliente estrella', 'Paga puntual: candidato a regalo, obsequio o descuento'], bueno: ['sem-verde', 'Buen cliente', 'Al corriente'], regular: ['sem-amarillo', 'Atrasado', 'Tiene saldo vencido reciente'], moroso: ['sem-rojo', 'Moroso', 'Varios meses o muchos días de atraso'], sin: ['sem-gris', 'Sin honorarios', 'No tiene cuota registrada'] };
 const CA_METODOS = { transferencia: 'Transferencia', deposito: 'Depósito bancario', efectivo: 'Efectivo', tarjeta: 'Tarjeta', cheque: 'Cheque', bonificacion: 'Bonificación o descuento' };
 const CA_PLANTILLA = 'Hola {cliente}:\n\nTe recordamos amablemente que tu saldo de honorarios con {despacho} es de {saldo}{vencidoTxt}.\n\nConceptos pendientes:\n{detalle}\n\n{datosPago}Si ya realizaste el pago, por favor envíanos tu comprobante. ¡Gracias por tu confianza!';
-const _caP = () => S.par.cartera || PAR_DEF.cartera;
+const _caP = () => ({ ...PAR_DEF.cartera, ...(S.par.cartera || {}) });
+/** Último mes de honorarios que ya se cobra: con cobro «mes siguiente», el mes anterior entra a la cartera a partir del día de corte (10) */
+function _caUltMes(k, hoy = _hoy()) {
+  const P = _caP(), mesAct = hoy.slice(0, 7), corte = +P.diaCorte || 10;
+  if ((k.venceMes || P.venceMes) === 'mismo') return mesAct;
+  return +hoy.slice(8, 10) >= corte ? _mAnt(mesAct) : _mAnt(_mAnt(mesAct));
+}
+/** Cuota del mes: excepción capturada > aumento programado > cuota base */
+const _caCuotaMes = (k, p) => { const aj = (k.ajustes || {})[p]; if (aj != null && aj !== '') return +aj; if (+k.cuotaNueva > 0 && /^\d{4}-\d{2}$/.test(k.cuotaDesde || '') && p >= k.cuotaDesde) return +k.cuotaNueva; return +k.cuota; };
 function _venceCargo(p, k) { const P = _caP(), mes = (k.venceMes || P.venceMes) === 'mismo' ? p : _mSig(p), ult = +finMes(mes).slice(8); return `${mes}-${pad2(Math.min(ult, +(k.diaPago || P.diaPago) || 10))}`; }
 /** Estado de cuenta de honorarios de un contribuyente */
 function carteraDe(c, hoy = _hoy()) {
   const k = c.cartera || {}, P = _caP(), cargos = [], mesAct = hoy.slice(0, 7);
   if (+k.cuota > 0 && /^\d{4}-\d{2}$/.test(k.inicio || '') && k.activo !== false) {
-    const fin = k.fin && k.fin < mesAct ? k.fin : mesAct;
+    const ultGen = _caUltMes(k, hoy), fin = k.fin && k.fin < ultGen ? k.fin : ultGen;
     for (let p = k.inicio, i = 0; p <= fin && i < 600; p = _mSig(p), i++) {
-      const aj = (k.ajustes || {})[p], monto = aj != null && aj !== '' ? +aj : +k.cuota;
+      const monto = _caCuotaMes(k, p);
       if (monto > 0) cargos.push({ id: 'm' + p, per: p, fecha: p + '-01', concepto: 'Honorarios de ' + nombreMes(p), monto: r2(monto), vence: _venceCargo(p, k) });
     }
   }
@@ -8093,6 +8101,19 @@ function carteraDe(c, hoy = _hoy()) {
   const ult = pagos[pagos.length - 1] || null, anio = y => ({ cargado: sum(cola.filter(x => x.per.startsWith(y)), x => x.monto), cobrado: sum(pagos.filter(p => p.fecha.startsWith(y)), p => p.monto) });
   return { c, k, cargos: cola, pagos, totalCargos, totalPagos, saldo, vencido, pend, venc, liq, buckets, diasProm, puntualidad, maxAtraso, porAnio, anteriores, clase, ult, anio, cubiertos: cola.filter(x => !x.extra && x.saldo <= 0.004).map(x => x.per), adeudados: pend.filter(x => !x.extra).map(x => x.per), antig: cola.length ? daysBetween(cola[0].fecha, hoy) : 0 };
 }
+/** Una sola vez: pasa el vencimiento de honorarios al último día del mes siguiente (antes el día 10) y deja que cada cliente siga los ajustes generales */
+async function migrarCartera(cfg) {
+  if (cfg.migCartera1) return;
+  const K = (S.par && S.par.cartera) || null;
+  if (K && +K.diaPago === 10) await guardarPar('cartera', { ...K, diaPago: 31, diaCorte: K.diaCorte || 10, aumentoSug: K.aumentoSug ?? 5 });
+  for (const c0 of S.contribs) {
+    const k0 = c0.cartera; if (!k0 || (+k0.diaPago !== 10 && k0.venceMes !== 'siguiente')) continue;
+    const c = await contribFresco(c0.rfc), k = { ...(c.cartera || {}) };
+    if (+k.diaPago === 10) k.diaPago = ''; if (k.venceMes === 'siguiente') k.venceMes = '';
+    c.cartera = k; await guardarContribObj(c);
+  }
+  await DB.setCfg('migCartera1', Date.now());
+}
 const _caChip = cl => `<span class="ca-chip ${CA_CLASE[cl][0]}" title="${esc(CA_CLASE[cl][2])}">${esc(CA_CLASE[cl][1])}</span>`;
 const _mesesTxt = L => { if (!L.length) return '—'; const g = []; let ini = L[0], prev = L[0]; for (const p of L.slice(1).concat([null])) { if (p && p === _mSig(prev)) { prev = p; continue; } g.push(ini === prev ? MESES_C[+ini.slice(5) - 1] + ' ' + ini.slice(2, 4) : `${MESES_C[+ini.slice(5) - 1]} ${ini.slice(2, 4)}–${MESES_C[+prev.slice(5) - 1]} ${prev.slice(2, 4)}`); ini = prev = p; } return g.join(', '); };
 VISTAS.cartera = async () => {
@@ -8109,6 +8130,8 @@ VISTAS.cartera = async () => {
   const dso = recientes ? Math.round(T.saldo / recientes * 90) : null;
   const acc = `<button class="btn" data-act="caExcel">${icono('descarga')}Exportar a Excel</button><button class="btn" data-act="imprimir">${icono('imprimir')}Imprimir</button><button class="btn btn-pri" data-act="caPago" data-rfc="">${icono('mas')}Registrar abono</button>`;
   let h = cabecera('Cartera de clientes', `Honorarios por cobrar del despacho <span class="sep">|</span> al ${fmtFecha(hoy)}`, acc);
+  { const ult = _caUltMes({}, hoy), sigM = _mSig(ult), corte = +P.diaCorte || 10, fAlta = `${_mSig(sigM)}-${pad2(corte)}`;
+    h += P.venceMes === 'mismo' ? '' : `<div class="aviso">${marca('justificado')}<div><b>Regla de cobro:</b> los honorarios de cada mes (la declaración que se presenta el día 17 del mes siguiente) entran a la cartera el día ${corte} del mes siguiente y vencen el ${+P.diaPago >= 28 ? 'último día' : 'día ' + esc(P.diaPago)} de ese mes. Hoy la cartera incluye hasta <b>${nombreMes(ult)}</b>, que vence el ${fmtFecha(_venceCargo(ult, {}))}; ${nombreMes(sigM)} se agrega el ${fmtFecha(fAlta)}. Cámbialo en «Respaldo y ajustes» › «Parámetros fiscales» › «Cartera».</div></div>`; }
   h += `<section class="cinta"><div><span class="c-et">Por cobrar</span><b class="num">${moneyS(T.saldo)}</b><small>${conCuota.filter(x => x.saldo > 0.004).length} clientes con saldo</small></div>
     <div><span class="c-et">${marca('riesgo')} Vencido</span><b class="num ${T.vencido ? 'txt-riesgo' : ''}">${moneyS(T.vencido)}</b><small>${T.saldo ? Math.round(100 * T.vencido / T.saldo) : 0} % de la cartera</small></div>
     <div><span class="c-et">Cobrado en ${nombreMes(mesSel)}</span><b class="num">${moneyS(cobMes)}</b><small>abonos registrados</small></div>
@@ -8150,12 +8173,15 @@ ACT.caConfig = async el => {
   <div class="modal-cuerpo"><div class="form-grid">
     <label>Cuota mensual a cobrar (total)<input id="caCuota" class="inp num" type="number" step="0.01" min="0" value="${esc(k.cuota ?? '')}"><small class="ayuda-campo">Lo que el cliente paga cada mes, con IVA si lo cobras.</small></label>
     <label>Se cobra desde el mes<input id="caInicio" class="inp" type="month" value="${esc(k.inicio || S.periodo)}"></label>
-    <label>Día límite de pago<input id="caDia" class="inp num" type="number" min="1" max="31" value="${esc(k.diaPago || P.diaPago)}"></label>
+    <label>Día límite de pago<input id="caDia" class="inp num" type="number" min="1" max="31" value="${esc(k.diaPago || P.diaPago)}"><small class="ayuda-campo">31 = último día del mes. Si lo dejas igual al de Ajustes (${esc(P.diaPago)}), sigue los cambios generales.</small></label>
     <label>La cuota de un mes vence<select id="caVenceMes" class="inp"><option value="siguiente"${(k.venceMes || P.venceMes) === 'siguiente' ? ' selected' : ''}>El mes siguiente (después de presentar)</option><option value="mismo"${(k.venceMes || P.venceMes) === 'mismo' ? ' selected' : ''}>El mismo mes (por adelantado)</option></select></label>
     <label>Dejar de cobrar después de (opcional)<input id="caFin" class="inp" type="month" value="${esc(k.fin || '')}"></label>
     <label class="chk"><input type="checkbox" id="caActivo"${k.activo !== false ? ' checked' : ''}> Cliente activo (genera cargos cada mes)</label>
     <label class="ancho">Notas de cobranza<input id="caNotas" class="inp" value="${esc(k.notas || '')}" placeholder="Ej. paga en efectivo en la oficina"></label>
   </div>
+  <h3 class="sub-h">Aumento de cuota programado</h3>
+  <p class="ayuda-campo">La nueva cuota se aplica sola desde el mes que indiques; los meses anteriores conservan la cuota actual. Avísale al cliente con al menos 30 días de anticipación.${+k.cuota > 0 ? ` Con el aumento sugerido de ${esc(P.aumentoSug)} %: ${money(Math.ceil(+k.cuota * (1 + (+P.aumentoSug || 0) / 100) / 50) * 50)} (redondeado a múltiplos de $50).` : ''}</p>
+  <div class="form-grid"><label>Nueva cuota mensual<input id="caCuotaNueva" class="inp num" type="number" step="0.01" min="0" value="${esc(k.cuotaNueva ?? '')}" placeholder="Sin aumento"></label><label>A partir del mes<input id="caCuotaDesde" class="inp" type="month" value="${esc(k.cuotaDesde || '')}"></label></div>
   <h3 class="sub-h">Meses con un importe distinto</h3><p class="ayuda-campo">Para descuentos, aumentos o meses que no se cobran (importe 0).</p>
   <div id="caAjList">${_caAjHtml()}</div><button class="btn btn-sec" data-act="caAjMas">${icono('mas')}Agregar mes</button>
   <h3 class="sub-h">Otros cargos</h3>
@@ -8169,7 +8195,8 @@ ACT.caAjMas = () => { _caAjLeer(); S.caAj.push({ p: S.periodo, v: '' }); $('#caA
 ACT.caAjQuitar = el => { _caAjLeer(); S.caAj.splice(+el.dataset.i, 1); $('#caAjList').innerHTML = _caAjHtml(); };
 function _caLeerConfig(k) {
   _caAjLeer();
-  Object.assign(k, { cuota: $('#caCuota').value === '' ? 0 : +$('#caCuota').value, inicio: $('#caInicio').value, diaPago: +$('#caDia').value || _caP().diaPago, venceMes: $('#caVenceMes').value, fin: $('#caFin').value || '', activo: $('#caActivo').checked, notas: $('#caNotas').value.trim(), ajustes: Object.fromEntries(S.caAj.filter(a => /^\d{4}-\d{2}$/.test(a.p) && a.v !== '').map(a => [a.p, +a.v])) });
+  const P = _caP(), dia = +$('#caDia').value || +P.diaPago, vm = $('#caVenceMes').value;
+  Object.assign(k, { cuota: $('#caCuota').value === '' ? 0 : +$('#caCuota').value, inicio: $('#caInicio').value, diaPago: dia === +P.diaPago ? '' : dia, venceMes: vm === P.venceMes ? '' : vm, cuotaNueva: $('#caCuotaNueva') && $('#caCuotaNueva').value !== '' ? +$('#caCuotaNueva').value : '', cuotaDesde: $('#caCuotaDesde') ? $('#caCuotaDesde').value : '', fin: $('#caFin').value || '', activo: $('#caActivo').checked, notas: $('#caNotas').value.trim(), ajustes: Object.fromEntries(S.caAj.filter(a => /^\d{4}-\d{2}$/.test(a.p) && a.v !== '').map(a => [a.p, +a.v])) });
 }
 ACT.caGuardarConfig = async el => {
   if (+$('#caCuota').value > 0 && !/^\d{4}-\d{2}$/.test($('#caInicio').value)) { toast('Indica desde qué mes se cobra.', 'error'); return; }
@@ -8769,7 +8796,7 @@ function seccionParametros() {
     ${[['pcObl', 'Quiénes están obligados (CFF y LISR)', C.obligados], ['pcReg', 'Reglamento del CFF', C.reglamento], ['pcPlazos', 'Plazos de envío (RMF)', C.plazos], ['pcRelPF', 'Relevo para personas físicas (RMF)', C.relevoPF], ['pcRelRes', 'Relevo del RESICO (RMF)', C.relevoResico], ['pcFormato', 'Formato de los archivos (Anexo 24)', C.formato]].map(([id, t, v]) => `<label class="ancho">${t}${_ta(id, v, 3)}</label>`).join('')}
     <label class="ancho">Enlaces oficiales (uno por renglón: dirección | título)${_ta('pcUrls', (C.urls || []).map(([u, t]) => `${u} | ${t}`).join('\n'), 5)}</label>
     <div class="acciones"><button class="btn" data-act="parRestaurar" data-k="contab">Restablecer textos incluidos</button><button class="btn btn-pri" data-act="parGuardar" data-k="contab">Guardar</button></div>`; }
-  if (T === 'cartera') { const K = P.cartera; h += `<div class="form-grid"><label>Día límite de pago predeterminado<input id="pkDia" class="inp num" type="number" min="1" max="31" value="${esc(K.diaPago)}"></label><label>La cuota de un mes vence<select id="pkVence" class="inp"><option value="siguiente"${K.venceMes === 'siguiente' ? ' selected' : ''}>El mes siguiente</option><option value="mismo"${K.venceMes === 'mismo' ? ' selected' : ''}>El mismo mes</option></select></label><label>Moroso: cargos vencidos desde<input id="pkMorC" class="inp num" type="number" min="1" value="${esc(K.morosoCargos)}"></label><label>Moroso: días de atraso mayores a<input id="pkMorD" class="inp num" type="number" min="1" value="${esc(K.morosoDias)}"></label><label>Cliente estrella: puntualidad mínima (%)<input id="pkExc" class="inp num" type="number" min="0" max="100" value="${esc(K.excelentePunt)}"></label><label>Buen cliente: puntualidad mínima (%)<input id="pkBue" class="inp num" type="number" min="0" max="100" value="${esc(K.buenoPunt)}"></label><label>Cargos pagados mínimos para calificar<input id="pkMin" class="inp num" type="number" min="1" value="${esc(K.minCargos)}"></label><label>Descuento sugerido a clientes estrella (%)<input id="pkDesc" class="inp num" type="number" min="0" max="100" value="${esc(K.descuentoBuen)}"></label></div>
+  if (T === 'cartera') { const K = { ...PAR_DEF.cartera, ...(P.cartera || {}) }; h += `<div class="form-grid"><label>Día límite de pago predeterminado<input id="pkDia" class="inp num" type="number" min="1" max="31" value="${esc(K.diaPago)}"><small class="ayuda-campo">31 = último día del mes siguiente (ej. la declaración de diciembre se paga a más tardar el 31 de enero).</small></label><label>Día de corte: desde qué día del mes se cobra el mes anterior<input id="pkCorte" class="inp num" type="number" min="1" max="28" value="${esc(K.diaCorte)}"><small class="ayuda-campo">Ej. 10: el 10 de enero entra a la cartera lo de diciembre.</small></label><label>Aumento anual sugerido (%)<input id="pkAum" class="inp num" type="number" min="0" max="100" step="0.5" value="${esc(K.aumentoSug)}"></label><label>La cuota de un mes vence<select id="pkVence" class="inp"><option value="siguiente"${K.venceMes === 'siguiente' ? ' selected' : ''}>El mes siguiente</option><option value="mismo"${K.venceMes === 'mismo' ? ' selected' : ''}>El mismo mes</option></select></label><label>Moroso: cargos vencidos desde<input id="pkMorC" class="inp num" type="number" min="1" value="${esc(K.morosoCargos)}"></label><label>Moroso: días de atraso mayores a<input id="pkMorD" class="inp num" type="number" min="1" value="${esc(K.morosoDias)}"></label><label>Cliente estrella: puntualidad mínima (%)<input id="pkExc" class="inp num" type="number" min="0" max="100" value="${esc(K.excelentePunt)}"></label><label>Buen cliente: puntualidad mínima (%)<input id="pkBue" class="inp num" type="number" min="0" max="100" value="${esc(K.buenoPunt)}"></label><label>Cargos pagados mínimos para calificar<input id="pkMin" class="inp num" type="number" min="1" value="${esc(K.minCargos)}"></label><label>Descuento sugerido a clientes estrella (%)<input id="pkDesc" class="inp num" type="number" min="0" max="100" value="${esc(K.descuentoBuen)}"></label></div>
     <label class="ancho">Mensaje de recordatorio de pago (variables: {cliente} {despacho} {saldo} {vencidoTxt} {detalle} {datosPago})${_ta('pkPlantilla', K.plantilla || CA_PLANTILLA, 8)}</label>
     <div class="acciones"><button class="btn" data-act="parRestaurar" data-k="cartera">Restablecer</button><button class="btn btn-pri" data-act="parGuardar" data-k="cartera">Guardar</button></div>`; }
   if (T === 'estrategias') h += `<p class="ayuda-campo">Textos que aparecen en las sugerencias de «Asesoría y estrategias». Escríbelos en lenguaje claro para el cliente; desactiva las que no quieras que se sugieran.</p>${Object.keys(AS_DEF).map(k => { const t = _asT(k); return `<details class="par-ob par-es" data-k="${k}"><summary>${t.activo === false ? '<s>' : ''}<b>${esc(t.titulo)}</b>${t.activo === false ? '</s>' : ''}</summary><div class="form-grid"><label class="chk"><input type="checkbox" data-f="activo"${t.activo !== false ? ' checked' : ''}> Sugerir esta estrategia</label><label class="ancho">Título<input class="inp" data-f="titulo" value="${esc(t.titulo)}"></label><label class="ancho">Recomendación<textarea class="inp" rows="3" data-f="rec">${esc(t.rec)}</textarea></label><label class="ancho">Fundamento<textarea class="inp" rows="2" data-f="fund">${esc(t.fund)}</textarea></label></div></details>`; }).join('')}
@@ -8796,7 +8823,7 @@ ACT.parGuardar = async el => {
   if (k === 'oblig') { await guardarPar('oblig', _leerObs()); await guardarPar('diasAviso', n('#pDiasAviso', 5)); await guardarPar('uma', n('#pUma', UMA_2026.anual)); }
   if (k === 'isn') await guardarPar('isn', { estado: $('#piEstado').value.trim(), tasa: n('#piTasa', 3), adicional: n('#piAdic', 0), adicionalNombre: $('#piAdicN').value.trim(), dia: n('#piDia', 17), redondeo: $('#piRed').checked, horasExtraSoloExento: $('#piHE').checked, exentos: $$('.piEx').filter(x => x.checked).map(x => x.value), fund: $('#piFund').value.trim() });
   if (k === 'contab') await guardarPar('contab', { tope: n('#pcTope', 4000000), obligados: $('#pcObl').value.trim(), reglamento: $('#pcReg').value.trim(), plazos: $('#pcPlazos').value.trim(), relevoPF: $('#pcRelPF').value.trim(), relevoResico: $('#pcRelRes').value.trim(), formato: $('#pcFormato').value.trim(), urls: $('#pcUrls').value.split('\n').map(l => l.split('|').map(x => x.trim())).filter(x => /^https?:\/\//.test(x[0])).map(([u, t]) => [u, t || u]) });
-  if (k === 'cartera') await guardarPar('cartera', { diaPago: n('#pkDia', 10), venceMes: $('#pkVence').value, morosoCargos: n('#pkMorC', 3), morosoDias: n('#pkMorD', 60), excelentePunt: n('#pkExc', 90), buenoPunt: n('#pkBue', 70), minCargos: n('#pkMin', 3), descuentoBuen: n('#pkDesc', 10), plantilla: $('#pkPlantilla').value });
+  if (k === 'cartera') await guardarPar('cartera', { diaPago: n('#pkDia', 31), diaCorte: Math.min(28, Math.max(1, n('#pkCorte', 10))), aumentoSug: n('#pkAum', 5), venceMes: $('#pkVence').value, morosoCargos: n('#pkMorC', 3), morosoDias: n('#pkMorD', 60), excelentePunt: n('#pkExc', 90), buenoPunt: n('#pkBue', 70), minCargos: n('#pkMin', 3), descuentoBuen: n('#pkDesc', 10), plantilla: $('#pkPlantilla').value });
   if (k === 'estrategias') { const out = {}; $$('.par-es').forEach(d => { const key = d.dataset.k, b = AS_DEF[key], v = f => $(`[data-f="${f}"]`, d), x = {}; if (!v('activo').checked) x.activo = false; for (const f of ['titulo', 'rec', 'fund']) { const val = v(f).value.trim(); if (val && val !== b[f]) x[f] = val; } if (Object.keys(x).length) out[key] = x; }); await guardarPar('estrategias', out); }
   if (k === 'envios') await guardarPar('envios', { diasAnticipacion: n('#peDias', 3), asunto: $('#peAsunto').value, plantilla: $('#pePlantilla').value, items: $$('.peIt').map(i => [i.dataset.id, i.value.trim() || i.dataset.id]) });
   if (k === 'despacho') await guardarPar('despacho', { rfc: $('#pdRfc').value.trim().toUpperCase(), cedula: $('#pdCed').value.trim(), telefono: $('#pdTel').value.trim(), correo: $('#pdCorreo').value.trim(), web: $('#pdWeb').value.trim(), direccion: $('#pdDir').value.trim(), datosPago: $('#pdPago').value.trim() });
@@ -18395,6 +18422,7 @@ async function iniciar() {
   S.rfc = cfg.ultimoRfc || '';
   S.filtroReg = cfg.filtroReg ?? 'auto';
   setTimeout(() => { migrarRebotes(cfg).catch(e => console.error(e)); }, 2500);
+  setTimeout(() => { migrarCartera(cfg).then(() => { if (S.vista === 'cartera') return render(); }).catch(e => console.error(e)); }, 3500);
   instalarEventos();
   await accesoIniciar();
   await recargarContribs();
